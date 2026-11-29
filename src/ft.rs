@@ -102,6 +102,19 @@ const BLINK_SCALE: f32 = 0.05;
 const LAUGH_DISCOUNT: f32 = 0.35;
 const SQUINT_PENALTY: f32 = 0.2;
 const HIDDEN_EYE_RATIO: f32 = 0.45;
+/// Eye de-noise tuning (webcam-resolution compensation).
+/// EAR band: gate fully shut above SQUINT_EAR_MAX + SPAN (open eye), fully
+/// open below SQUINT_EAR_MAX (real squint/closed aperture).
+const SQUINT_EAR_MAX: f32 = 0.22;
+const SQUINT_EAR_SPAN: f32 = 0.08;
+const GAZE_DEADZONE: f32 = 0.12;
+const EYE_WIDE_GAIN: f32 = 1.6;
+/// Tongue emulation tuning (normalized mouth geometry).
+const TONGUE_JAW_RATIO: f32 = 0.55;
+const TONGUE_OUT_THRESHOLD: f32 = 0.12;
+const TONGUE_OUT_SPAN: f32 = 0.10;
+const TONGUE_XY_SPAN: f32 = 0.10;
+const TONGUE_X_BIAS: f32 = 0.0;
 const MIN_PRESENCE: f32 = 0.5;
 const RECROP_DEGREES: f32 = 8.0;
 const CROP_SCALE: f32 = 1.3;
@@ -872,11 +885,11 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
         let result = analyze_frame_tracked(sessions_ref, &rgb, fres_w, fres_h, &mut track);
         let infer_ms = t_start.elapsed().as_secs_f32() * 1000.0;
 
-        let (bs_raw, ear_l, ear_r, face_found, face_box_src) = match result {
+        let (bs_raw, ear_l, ear_r, face_found, face_box_src, mouth_geo) = match result {
             Ok(r) => r,
             Err(e) => {
                 last_error = e;
-                ([0.0; 52], None, None, false, None)
+                ([0.0; 52], None, None, false, None, None)
             }
         };
         infer_ema = infer_ema.mul_add(0.9, infer_ms * 0.1);
@@ -919,7 +932,7 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
         }
 
         // ── Build v2 parameter values ────────────────────────────────────
-        let target = compute_v2_params(&bs, ear_l, ear_r);
+        let target = compute_v2_params(&bs, ear_l, ear_r, mouth_geo);
 
         // Smoothing (EMA). Face lost: ease everything toward neutral.
         let strength = with_config(|c| c.smoothing).unwrap_or(0.4);
@@ -1098,9 +1111,29 @@ struct Face {
     kps: [[f32; 2]; 5],
 }
 
-/// Blendshape scores + per-eye EAR log-odds + whether a face was found +
-/// face box in full-frame pixels (for the preview overlay).
-type FrameResult = ([f32; 52], Option<f32>, Option<f32>, bool, Option<[f32; 4]>);
+/// Mouth-geometry snapshot from the mesh (normalized → resolution-independent),
+/// for tongue emulation and eye-noise gating.
+#[derive(Clone, Copy, Default)]
+struct MouthGeo {
+    /// Horizontal offset of lower-inner lip from mouth center / corner width.
+    inner_lip_x: f32,
+    /// Vertical drop of lower-inner lip below the corners line / corner width.
+    inner_lip_y: f32,
+    /// (funnel − pucker) pair, drives roll flavor.
+    roll_mix: f32,
+    /// Jaw opening fraction (0..1).
+    jaw_open: f32,
+    /// Min raw EAR of both eyes (worker adds the baseline discriminator).
+    ear_min: f32,
+}
+type FrameResult = (
+    [f32; 52],
+    Option<f32>,
+    Option<f32>,
+    bool,
+    Option<[f32; 4]>,
+    Option<MouthGeo>,
+);
 
 fn analyze_frame_tracked(
     s: &mut Sessions,
@@ -1163,12 +1196,12 @@ fn analyze_frame_tracked(
         } else {
             st.cache = None;
             st.cache_box = None;
-            return Ok(([0.0; 52], None, None, false, None));
+            return Ok(([0.0; 52], None, None, false, None, None));
         }
     }
 
     let Some(crop) = st.cache.as_ref().copied() else {
-        return Ok(([0.0; 52], None, None, false, None));
+        return Ok(([0.0; 52], None, None, false, None, None));
     };
 
     // ── Mesh passes on the (cached or fresh) crop ────────────────────────
@@ -1206,7 +1239,7 @@ fn analyze_frame_tracked(
             // detection) — force a real detection next frame.
             st.cache = None;
             st.force_detect = true;
-            return Ok(([0.0; 52], None, None, false, None));
+            return Ok(([0.0; 52], None, None, false, None, None));
         }
     }
     st.force_detect = false;
@@ -1226,7 +1259,32 @@ fn analyze_frame_tracked(
     }
     let scores = blendshapes_run(s, st.points.as_slice().try_into().expect("points shape"))?;
 
-    Ok((scores, logit_l, logit_r, true, st.cache_box))
+    // Mouth geometry from the full mesh (crop-pixel coords, normalized by the
+    // mouth-corner width so numbers are resolution-independent).
+    // Landmarks: 61/291 corners, 13 upper-inner lip, 14 lower-inner lip.
+    let lc = (landmarks[3 * 61], landmarks[3 * 61 + 1]);
+    let rc = (landmarks[3 * 291], landmarks[3 * 291 + 1]);
+    let lower_in = (landmarks[3 * 14], landmarks[3 * 14 + 1]);
+    let face_w = ((rc.0 - lc.0).abs() + 1e-3).max(1.0);
+    let mouth_cx = 0.5 * (lc.0 + rc.0);
+    let corners_y = 0.5 * (lc.1 + rc.1);
+    let geo = MouthGeo {
+        inner_lip_x: (lower_in.0 - mouth_cx) / face_w,
+        inner_lip_y: (lower_in.1 - corners_y) / face_w,
+        roll_mix: scores[BS.iter().position(|n| *n == "mouthFunnel").unwrap_or(0)]
+            - scores[BS.iter().position(|n| *n == "mouthPucker").unwrap_or(0)],
+        jaw_open: scores[BS.iter().position(|n| *n == "jawOpen").unwrap_or(0)],
+        ear_min: ear_l_val.min(ear_r_val),
+    };
+
+    Ok((
+        scores,
+        logit_l,
+        logit_r,
+        true,
+        st.cache_box,
+        Some(geo),
+    ))
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -1477,7 +1535,12 @@ fn blendshapes_run(s: &mut Sessions, points: &[f32; 2 * SUBSET.len()]) -> Result
 // ── FT/v2 values from blendshapes ────────────────────────────────────────────
 
 /// Sign conventions: subject's-left = +1 on X axes, up = +1 on Y axes.
-fn compute_v2_params(bs: &[f32; 52], ear_l: Option<f32>, ear_r: Option<f32>) -> HashMap<String, f32> {
+fn compute_v2_params(
+    bs: &[f32; 52],
+    ear_l: Option<f32>,
+    ear_r: Option<f32>,
+    geo: Option<MouthGeo>,
+) -> HashMap<String, f32> {
     let g = |name: &str| -> f32 {
         let idx = BS.iter().position(|n| *n == name).unwrap_or(0);
         bs[idx].clamp(0.0, 1.0)
@@ -1512,7 +1575,37 @@ fn compute_v2_params(bs: &[f32; 52], ear_l: Option<f32>, ear_r: Option<f32>) -> 
     put_signed(&mut m, "JawX", jaw_x_raw);
     put(&mut m, "MouthClosed", g("mouthClose"));
 
-    // Eyes
+    // Eyes. Squint is noise-dominated at webcam resolution (glasses/shadows),
+    // and anime avatars shrink the pupil off squint → constant "small pupils".
+    // Real squint narrows the aperture: gate it with the min-EAR signal —
+    // glasses shadows don't narrow the aperture, real squints do.
+    let squint_raw = 0.5 * (bs[I_SQUINT_L] + bs[I_SQUINT_R]);
+    // Raw aperture (min EAR of both eyes): open ≈ 0.35, squint ≈ 0.15–0.25,
+    // closed ≈ 0.05. Gate opens only when the aperture has narrowed enough to
+    // be a real squint (glasses shadows leave the aperture wide).
+    let ear_min = geo.map(|g_| g_.ear_min).unwrap_or(1.0);
+    let squint_gate = ((SQUINT_EAR_MAX - ear_min) / SQUINT_EAR_SPAN).clamp(0.0, 1.0);
+    let squint = squint_raw * squint_gate;
+    let squint_l = bs[I_SQUINT_L] * squint_gate;
+    let squint_r = bs[I_SQUINT_R] * squint_gate;
+
+    // Gaze dead-zone: sub-threshold eyeLook noise reads as wobbly eyes.
+    let dz = |v: f32| {
+        if v.abs() < GAZE_DEADZONE {
+            0.0
+        } else {
+            (v - v.signum() * GAZE_DEADZONE) / (1.0 - GAZE_DEADZONE)
+        }
+    };
+    let gx_l = dz(gx_l);
+    let gx_r = dz(gx_r);
+    let gy_l = dz(gy_l);
+    let gy_r = dz(gy_r);
+
+    // Wide needs gain at low res or it never lifts off zero.
+    let wide_l = (g("eyeWideLeft") * EYE_WIDE_GAIN).min(1.0);
+    let wide_r = (g("eyeWideRight") * EYE_WIDE_GAIN).min(1.0);
+
     put_signed(&mut m, "EyeLeftX", gx_l);
     put_signed(&mut m, "EyeLeftY", gy_l);
     put_signed(&mut m, "EyeRightX", gx_r);
@@ -1528,13 +1621,13 @@ fn compute_v2_params(bs: &[f32; 52], ear_l: Option<f32>, ear_r: Option<f32>) -> 
     put(&mut m, "EyeLidLeft", open_l);
     put(&mut m, "EyeLidRight", open_r);
     put(&mut m, "EyeLid", open_avg);
-    put(&mut m, "EyeSquintLeft", bs[I_SQUINT_L]);
-    put(&mut m, "EyeSquintRight", bs[I_SQUINT_R]);
-    put(&mut m, "EyeSquint", 0.5 * (bs[I_SQUINT_L] + bs[I_SQUINT_R]));
-    put(&mut m, "EyesSquint", 0.5 * (bs[I_SQUINT_L] + bs[I_SQUINT_R]));
-    put(&mut m, "EyeWideLeft", g("eyeWideLeft"));
-    put(&mut m, "EyeWideRight", g("eyeWideRight"));
-    put(&mut m, "EyeWide", 0.5 * (g("eyeWideLeft") + g("eyeWideRight")));
+    put(&mut m, "EyeSquintLeft", squint_l);
+    put(&mut m, "EyeSquintRight", squint_r);
+    put(&mut m, "EyeSquint", squint);
+    put(&mut m, "EyesSquint", squint);
+    put(&mut m, "EyeWideLeft", wide_l);
+    put(&mut m, "EyeWideRight", wide_r);
+    put(&mut m, "EyeWide", 0.5 * (wide_l + wide_r));
 
     // Brows
     put(&mut m, "BrowLowererLeft", g("browDownLeft"));
@@ -1644,17 +1737,31 @@ fn compute_v2_params(bs: &[f32; 52], ear_l: Option<f32>, ear_r: Option<f32>) -> 
     put(&mut m, "SmileSadRight", sf_r);
     put(&mut m, "SmileSad", 0.5 * (sf_l + sf_r));
 
-    // Tongue: no tongue model in v1 — hold neutral so animators don't stick.
-    for k in [
-        "TongueOut",
-        "TongueY",
-        "TongueRoll",
-        "TongueArchY",
-        "TongueShape",
-    ] {
-        put(&mut m, k, 0.0);
-    }
-    put_signed(&mut m, "TongueX", 0.0);
+    // Tongue: no dedicated tongue model (Nyades runs its own ONNX) — emulate
+    // directionally from mesh mouth geometry: visible tongue ⇔ jaw wide AND
+    // the lower-inner lip drops further than the jaw-open line predicts;
+    // X/Y from that lip point's offset from the mouth center.
+    let (t_out, tx, ty) = match geo {
+        Some(g_) => {
+            let expected = g_.jaw_open * TONGUE_JAW_RATIO;
+            let excess = g_.inner_lip_y - expected;
+            let mut out = ((excess - TONGUE_OUT_THRESHOLD) / TONGUE_OUT_SPAN).clamp(0.0, 1.0);
+            if g_.jaw_open < 0.25 {
+                out = 0.0;
+            }
+            let x = ((g_.inner_lip_x - TONGUE_X_BIAS) / TONGUE_XY_SPAN).clamp(-1.0, 1.0)
+                * g_.jaw_open.clamp(0.0, 1.0);
+            let y = (excess / TONGUE_XY_SPAN).clamp(-1.0, 1.0) * g_.jaw_open.clamp(0.0, 1.0);
+            (out, x, y)
+        }
+        None => (0.0, 0.0, 0.0),
+    };
+    put(&mut m, "TongueOut", t_out);
+    put_signed(&mut m, "TongueX", tx);
+    put_signed(&mut m, "TongueY", ty);
+    put(&mut m, "TongueRoll", 0.0);
+    put(&mut m, "TongueArchY", 0.0);
+    put(&mut m, "TongueShape", 0.0);
     put_signed(&mut m, "TongueTwistLeft", 0.0);
     put_signed(&mut m, "TongueTwistRight", 0.0);
 
@@ -1865,10 +1972,69 @@ mod tests {
         assert!(FT_V2_PARAMS.len() >= 100);
         // Full param coverage from compute_v2_params (zeros for every key).
         let bs = [0.0f32; 52];
-        let target = compute_v2_params(&bs, Some(2.0), Some(2.0));
+        let target = compute_v2_params(&bs, Some(2.0), Some(2.0), None);
         for n in FT_V2_PARAMS.iter().copied() {
             assert!(target.contains_key(n), "compute_v2_params missing {n}");
         }
+    }
+
+    /// Regression: glasses-shadow squint must NOT shrink pupils; squint fires
+    /// only when the aperture actually narrows (EAR), and gaze has a dead-zone.
+    #[test]
+    fn eye_squint_gated_by_ear_and_gaze_deadzone() {
+        let mut bs = [0.0f32; 52];
+        bs[BS.iter().position(|n| *n == "eyeSquintLeft").unwrap()] = 0.8;
+        bs[BS.iter().position(|n| *n == "eyeSquintRight").unwrap()] = 0.8;
+        // High squint blendshape, but aperture WIDE open (glasses shadow case):
+        // ear_min far above gate → gate shut → squint ≈ 0.
+        let geo_wide = MouthGeo {
+            inner_lip_x: 0.0,
+            inner_lip_y: 0.0,
+            roll_mix: 0.0,
+            jaw_open: 0.0,
+            ear_min: 0.35, // aperture wide open (glasses shadow case)
+        };
+        let out = compute_v2_params(&bs, None, None, Some(geo_wide));
+        assert!(out["EyeSquint"] < 0.05, "shadows must not squint: {}", out["EyeSquint"]);
+
+        // Aperture narrowed (real squint): gate opens.
+        let geo_narrow = MouthGeo { ear_min: 0.12, ..geo_wide };
+        let out = compute_v2_params(&bs, None, None, Some(geo_narrow));
+        assert!(out["EyeSquint"] > 0.5, "real squint must fire: {}", out["EyeSquint"]);
+
+        // Gaze dead-zone: small wobble → 0.
+        bs[BS.iter().position(|n| *n == "eyeLookInLeft").unwrap()] = 0.06;
+        bs[BS.iter().position(|n| *n == "eyeLookOutLeft").unwrap()] = 0.0;
+        let out = compute_v2_params(&bs, None, None, Some(geo_narrow));
+        assert_eq!(out["EyeLeftX"], 0.0, "dead-zone must gate wobble");
+    }
+
+    /// Tongue emulation: visible only when jaw is open AND the lower lip drops
+    /// beyond the jaw-open expectation; X follows lip offset.
+    #[test]
+    fn tongue_emulation_semantics() {
+        let mut bs = [0.0f32; 52];
+        bs[BS.iter().position(|n| *n == "jawOpen").unwrap()] = 0.0;
+        // Closed mouth, lip anywhere → no tongue (jaw gate).
+        let geo = MouthGeo {
+            inner_lip_x: 0.0,
+            inner_lip_y: 0.5,
+            roll_mix: 0.0,
+            jaw_open: 0.1,
+            ear_min: 0.15,
+        };
+        let out = compute_v2_params(&bs, None, None, Some(geo));
+        assert_eq!(out["TongueOut"], 0.0, "jaw gate");
+
+        // Jaw open, lip on the jaw line (no excess) → no tongue.
+        let geo = MouthGeo { jaw_open: 0.8, inner_lip_y: 0.8 * TONGUE_JAW_RATIO, ..geo };
+        let out = compute_v2_params(&bs, None, None, Some(geo));
+        assert_eq!(out["TongueOut"], 0.0, "no excess drop → no tongue");
+
+        // Jaw open + excess drop → tongue out.
+        let geo = MouthGeo { jaw_open: 0.8, inner_lip_y: 0.8 * TONGUE_JAW_RATIO + 0.2, ..geo };
+        let out = compute_v2_params(&bs, None, None, Some(geo));
+        assert!(out["TongueOut"] > 0.7, "excess drop → tongue out: {}", out["TongueOut"]);
     }
 
     #[test]
