@@ -1,0 +1,156 @@
+<?xml version='1.0' encoding='utf-8'?>
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+    <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?else ?>
+    <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?endif ?>
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='Chocola'
+        UpgradeCode='077D5AE3-D912-41C3-8663-2A60CBA01FF1'
+        Manufacturer='Aayuri'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <Package Id='*'
+            Keywords='Installer'
+            Description='Chocola - VRChat OSC Toolkit'
+            Manufacturer='Aayuri'
+            InstallerVersion='450'
+            Languages='1033'
+            Compressed='yes'
+            InstallScope='perMachine'
+            SummaryCodepage='1252'
+            />
+
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
+        <Property Id='DiskPrompt' Value='Chocola Installation'/>
+        <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER'/>
+
+        <Icon Id='Product.ico' SourceFile='chocola.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='Product.ico'/>
+
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
+                <Directory Id='APPLICATIONFOLDER' Name='Chocola'>
+                    <Component Id='MainExe' Guid='*'>
+                        <File
+                            Id='exe0'
+                            Name='Chocola.exe'
+                            DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\Chocola.exe'
+                            KeyPath='yes'/>
+                    </Component>
+
+                    <Component Id='AppIconPng' Guid='*'>
+                        <File Id='IconPng'
+                            Name='chocola_icon.png'
+                            DiskId='1'
+                            Source='chocola_icon.png'
+                            KeyPath='yes'/>
+                    </Component>
+
+                    <Component Id='AppIconIco' Guid='*'>
+                        <File Id='IconIco'
+                            Name='chocola.ico'
+                            DiskId='1'
+                            Source='chocola.ico'
+                            KeyPath='yes'/>
+                    </Component>
+
+                    <Directory Id='FontsDir' Name='fonts'>
+                        <Component Id='NerdFont' Guid='*'>
+                            <File Id='FiraCodeNerd'
+                                Name='FiraCodeNerdFont-Regular.ttf'
+                                DiskId='1'
+                                Source='fonts\FiraCodeNerdFont-Regular.ttf'
+                                DefaultLanguage='1033'
+                                KeyPath='yes'/>
+                        </Component>
+                        <Directory Id='FontsExtras' Name='extras'>
+                            <Directory Id='FontsTtf' Name='ttf'>
+                                <Component Id='InterFont' Guid='*'>
+                                    <File Id='InterRegular'
+                                        Name='Inter-Regular.ttf'
+                                        DiskId='1'
+                                        Source='fonts\extras\ttf\Inter-Regular.ttf'
+                                        DefaultLanguage='1033'
+                                        KeyPath='yes'/>
+                                </Component>
+                            </Directory>
+                        </Directory>
+                    </Directory>
+                </Directory>
+            </Directory>
+
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ApplicationProgramsFolder' Name='Chocola'/>
+            </Directory>
+            <Directory Id='DesktopFolder' Name='Desktop'/>
+        </Directory>
+
+        <DirectoryRef Id='APPLICATIONFOLDER'>
+            <Component Id='Shortcuts' Guid='A7C3E91B-4F2D-4C8A-9B11-6E2F0D8A1C44'>
+                <Shortcut
+                    Id='StartMenuShortcut'
+                    Directory='ApplicationProgramsFolder'
+                    Name='Chocola'
+                    Description='Chocola - VRChat OSC Toolkit'
+                    Target='[APPLICATIONFOLDER]Chocola.exe'
+                    WorkingDirectory='APPLICATIONFOLDER'
+                    Icon='Product.ico'/>
+                <Shortcut
+                    Id='DesktopShortcut'
+                    Directory='DesktopFolder'
+                    Name='Chocola'
+                    Description='Chocola - VRChat OSC Toolkit'
+                    Target='[APPLICATIONFOLDER]Chocola.exe'
+                    WorkingDirectory='APPLICATIONFOLDER'
+                    Icon='Product.ico'/>
+                <RemoveFolder Id='RemoveStartMenuFolder' Directory='ApplicationProgramsFolder' On='uninstall'/>
+                <RegistryValue
+                    Root='HKCU'
+                    Key='Software\Aayuri\Chocola'
+                    Name='installed'
+                    Type='integer'
+                    Value='1'
+                    KeyPath='yes'/>
+            </Component>
+        </DirectoryRef>
+
+        <Feature
+            Id='Binaries'
+            Title='Chocola'
+            Description='Installs Chocola, fonts, and icons.'
+            Level='1'
+            ConfigurableDirectory='APPLICATIONFOLDER'
+            AllowAdvertise='no'
+            Display='expand'
+            Absent='disallow'>
+            <ComponentRef Id='MainExe'/>
+            <ComponentRef Id='AppIconPng'/>
+            <ComponentRef Id='AppIconIco'/>
+            <ComponentRef Id='NerdFont'/>
+            <ComponentRef Id='InterFont'/>
+            <ComponentRef Id='Shortcuts'/>
+        </Feature>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
+
+        <UI>
+            <UIRef Id='WixUI_InstallDir'/>
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='InstallDirDlg' Order='2'>1</Publish>
+            <Publish Dialog='InstallDirDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='2'>1</Publish>
+        </UI>
+
+    </Product>
+
+</Wix>

@@ -1,0 +1,66 @@
+[package]
+name = "Chocola"
+version = "0.2.4"
+edition = "2021"
+license = "MIT"
+authors = ["Aayuri"]
+description = "Chocola — VRChat OSC Toolkit"
+
+[package.metadata.wix]
+upgrade-guid = "077D5AE3-D912-41C3-8663-2A60CBA01FF1"
+path-guid = "D1B5EE80-EFDA-4AFE-A853-F2438A54A2E5"
+license = false
+eula = false
+product-icon = "chocola.ico"
+name = "Chocola"
+
+[dependencies]
+eframe = "0.27.2"
+rosc = "0.11.4"
+windows = { version = "0.56.0", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Media_Control",
+    "Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+chrono = "0.4.38"
+dirs = "5.0.1"
+tokio = { version = "1.37.0", features = ["full"] }
+rspotify = "0.12.0"
+webbrowser = "1.0.4"
+dotenv = "0.15.0"
+once_cell = "1.19.0"
+ctrlc = "3.4.2"
+open = "5.0.0"
+rfd = "0.14.0"
+vrchatapi = "1.19.4"
+serde = { version = "1.0.197", features = ["derive"] }
+reqwest = { version = "0.12.3", features = ["blocking", "json", "cookies"] }
+openweathermap_lib = "0.1.0-pre.3"
+sha2 = "0.10.8"
+serde_json = "1.0.116"
+image = { version = "0.24", features = ["jpeg", "png"] }
+lazy_static = "1.4.0"
+crossbeam-channel = "0.5.11"
+axum = "0.7.4"
+openvr = { git = "https://github.com/rust-openvr/rust-openvr" }
+openvr_sys = "2.1.4"
+ab_glyph = "0.2"
+
+[build-dependencies]
+winres = "0.1.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
