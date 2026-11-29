@@ -1486,6 +1486,83 @@ impl eframe::App for AppMonitor {
                                 });
                                 ui.add_space(10.0);
 
+                                // Camera preview (worker publishes RGBA; we only
+                                // upload the texture — decode stays off the UI thread).
+                                card_frame().show(ui, |ui| {
+                                    ui.label(overline("PREVIEW"));
+                                    ui.add_space(4.0);
+                                    match crate::ft::preview_snapshot() {
+                                        Some((rgba, w, h, face, box_n)) => {
+                                            // Re-upload only when the frame stamp changed
+                                            // — load_texture replaces the same handle
+                                            // name, so no texture churn.
+                                            let stamp = crate::ft::preview_stamp();
+                                            let tex = match ui
+                                                .ctx()
+                                                .data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("ft_preview_tex")))
+                                            {
+                                                Some(t) if ui
+                                                    .ctx()
+                                                    .data(|d| d.get_temp::<u64>(egui::Id::new("ft_preview_stamp")))
+                                                    == Some(stamp) => t,
+                                                _ => {
+                                                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                                                        [w as usize, h as usize],
+                                                        &rgba,
+                                                    );
+                                                    let handle = ui.ctx().load_texture(
+                                                        "ft_preview",
+                                                        color,
+                                                        egui::TextureOptions::LINEAR,
+                                                    );
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(egui::Id::new("ft_preview_tex"), handle.clone());
+                                                        d.insert_temp(egui::Id::new("ft_preview_stamp"), stamp);
+                                                    });
+                                                    handle
+                                                }
+                                            };
+                                            let size = egui::vec2(w as f32, h as f32);
+                                            let (resp, painter) =
+                                                ui.allocate_painter(size, egui::Sense::hover());
+                                            painter.image(
+                                                tex.id(),
+                                                resp.rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::WHITE,
+                                            );
+                                            if face {
+                                                if let Some([nx, ny, nw, nh]) = box_n {
+                                                    let r = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            resp.rect.left() + nx * size.x,
+                                                            resp.rect.top() + ny * size.y,
+                                                        ),
+                                                        egui::vec2(nw * size.x, nh * size.y),
+                                                    );
+                                                    painter.rect_stroke(
+                                                        r,
+                                                        4.0,
+                                                        egui::Stroke::new(2.0, egui::Color32::from_rgb(80, 210, 100)),
+                                                    );
+                                                }
+                                                ui.label(label_dim("Face locked — tracking"));
+                                            } else {
+                                                ui.label(label_dim("No face in view"));
+                                            }
+                                        }
+                                        None => {
+                                            ui.label(label_dim(
+                                                "Preview starts with tracking — enable it above.",
+                                            ));
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+
                                 card_frame().show(ui, |ui| {
                                     ui.label(overline("PROTOCOL"));
                                     ui.add_space(4.0);

@@ -25,7 +25,7 @@ use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -129,6 +129,58 @@ const FT_V2_PARAMS: [&str; 116] = [
 ];
 
 // ── Shared state the UI reads ────────────────────────────────────────────────
+// ── Camera preview (worker writes a small RGBA frame, UI uploads as texture) ──
+struct Preview {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    /// Last frame's capture timestamp (Instant epoch ms).
+    stamp_ms: u64,
+    /// True when inference found a face this frame (drives box color).
+    face: bool,
+    /// Face box in preview coordinates (normalized 0..1).
+    box_n: Option<[f32; 4]>,
+}
+
+static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
+const PREVIEW_MAX_W: usize = 480;
+
+/// Downsample RGB → RGBA at ≤480 px wide (nearest neighbor, worker thread).
+fn publish_preview(rgb: &[u8], w: u32, h: u32, face_box: Option<[f32; 4]>, face: bool) {
+    let dw = (PREVIEW_MAX_W as u32).min(w) as usize;
+    let dh = ((dw as u64 * h as u64 / w as u64).max(1)) as usize;
+    let mut rgba = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = (y as u64 * h as u64 / dh as u64) as usize;
+        for x in 0..dw {
+            let sx = (x as u64 * w as u64 / dw as u64) as usize;
+            let si = (sy * w as usize + sx) * 3;
+            let di = (y * dw + x) * 4;
+            rgba[di] = rgb[si];
+            rgba[di + 1] = rgb[si + 1];
+            rgba[di + 2] = rgb[si + 2];
+            rgba[di + 3] = 255;
+        }
+    }
+    // Face box was computed on the full frame — scale into preview space.
+    let box_n = face_box.map(|[nx, ny, nw, nh]| {
+        [nx / w as f32, ny / h as f32, nw / w as f32, nh / h as f32]
+    });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(mut p) = PREVIEW.lock() {
+        *p = Some(Preview {
+            rgba,
+            width: dw as u32,
+            height: dh as u32,
+            stamp_ms: now,
+            face,
+            box_n,
+        });
+    }
+}
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CAM_SELECTED: AtomicUsize = AtomicUsize::new(0);
@@ -164,6 +216,10 @@ struct Config {
     protocol_legacy: bool,
     smoothing: f32, // 0 = off … 1 = max smoothing
     neutral: Option<Vec<f32>>,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    camera: Option<String>,
 }
 
 impl Default for Config {
@@ -173,6 +229,8 @@ impl Default for Config {
             protocol_legacy: true,
             smoothing: 0.4,
             neutral: None,
+            enabled: false,
+            camera: None,
         }
     }
 }
@@ -210,16 +268,28 @@ fn config_or(default: bool, f: impl FnOnce(&mut Config) -> bool) -> bool {
 // ── UI-facing API ────────────────────────────────────────────────────────────
 
 pub fn spawn() {
-    let cfg = load_config();
+    let mut cfg = load_config();
     if !cfg.protocol_v2 && !cfg.protocol_legacy {
-        let mut cfg = cfg;
+        // Never persist a config where both protocol families are off —
+        // that would make FT silently dead on relaunch.
         cfg.protocol_v2 = true;
         cfg.protocol_legacy = true;
     }
-    *CONFIG.lock().unwrap() = Some(load_config());
+    let enable_at_start = cfg.enabled;
+    let camera_at_start = cfg.camera.clone();
+    *CONFIG.lock().unwrap() = Some(cfg);
 
     let (tx, rx) = mpsc::channel::<FtCmd>();
     let _ = CMD_TX.set(Mutex::new(tx));
+
+    // Restore persisted enable/camera selection so a session survives relaunch.
+    ENABLED.store(enable_at_start, Ordering::Relaxed);
+    if let Some(name) = camera_at_start {
+        CAM_SELECTED.store(
+            cameras().iter().position(|n| *n == name).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
 
     // Camera enumeration (own thread: MSMF device probing is slow).
     reenumerate_cameras();
@@ -264,6 +334,28 @@ fn reenumerate_cameras() {
     }
 }
 
+/// Millisecond stamp of the last published preview frame (cheap change detector).
+pub fn preview_stamp() -> u64 {
+    PREVIEW
+        .lock()
+        .ok()
+        .and_then(|p| p.as_ref().map(|p| p.stamp_ms))
+        .unwrap_or(0)
+}
+
+/// Snapshot of the latest camera frame for the UI preview (RGBA + dims + face box).
+pub fn preview_snapshot() -> Option<(Vec<u8>, u32, u32, bool, Option<[f32; 4]>)> {
+    let p = PREVIEW.lock().ok()?;
+    let p = p.as_ref()?;
+    Some((
+        p.rgba.clone(),
+        p.width as u32,
+        p.height as u32,
+        p.face,
+        p.box_n,
+    ))
+}
+
 pub fn status() -> FtStatus {
     STATUS.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
 }
@@ -278,6 +370,11 @@ pub fn camera_selected() -> usize {
 
 pub fn set_camera(idx: usize) {
     CAM_SELECTED.store(idx, Ordering::Relaxed);
+    let name = cameras().get(idx).cloned();
+    with_config(|c| {
+        c.camera = name;
+        save_config(c);
+    });
 }
 
 pub fn enabled() -> bool {
@@ -286,6 +383,10 @@ pub fn enabled() -> bool {
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+    with_config(|c| {
+        c.enabled = on;
+        save_config(c);
+    });
 }
 
 pub fn protocol_v2() -> bool {
@@ -495,6 +596,60 @@ fn load_sessions(dir: &PathBuf) -> Result<Sessions, String> {
     })
 }
 
+/// Open the camera whose name matches `want_name`, at a FRESHLY-enumerated
+/// index (UI list positions go stale when virtual cams come and go), trying a
+/// ladder of common formats. Returns the opened streaming camera.
+fn camera_open_desired(want_name: &str) -> Result<nokhwa::Camera, String> {
+    let ladder: [nokhwa::utils::RequestedFormatType; 4] = [
+        nokhwa::utils::RequestedFormatType::Closest(nokhwa::utils::CameraFormat::new_from(
+            640,
+            480,
+            nokhwa::utils::FrameFormat::MJPEG,
+            30,
+        )),
+        nokhwa::utils::RequestedFormatType::Closest(nokhwa::utils::CameraFormat::new_from(
+            640,
+            480,
+            nokhwa::utils::FrameFormat::YUYV,
+            30,
+        )),
+        nokhwa::utils::RequestedFormatType::AbsoluteHighestResolution,
+        nokhwa::utils::RequestedFormatType::None,
+    ];
+    let list = nokhwa::query(nokhwa::utils::ApiBackend::MediaFoundation)
+        .map_err(|e| format!("camera enumeration failed: {e}"))?;
+    let mut last_err = String::from("camera not found");
+    for c in list.iter() {
+        if !want_name.is_empty() && c.human_name() != want_name {
+            continue;
+        }
+        for req in ladder.iter() {
+            let requested =
+                nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(req.clone());
+            match nokhwa::Camera::new(c.index().clone(), requested) {
+                Ok(mut cam) => match cam.open_stream() {
+                    Ok(()) => {
+                        // A device that opens but never delivers a frame
+                        // (broken virtual cams do exactly this) must fall
+                        // through — "streaming" without frames is useless.
+                        match cam.frame() {
+                            Ok(_) => return Ok(cam),
+                            Err(e) => {
+                                last_err =
+                                    format!("{} opened but no frame: {e}", c.human_name());
+                                drop(cam);
+                            }
+                        }
+                    }
+                    Err(e) => last_err = format!("open_stream: {e}"),
+                },
+                Err(e) => last_err = format!("format {:?}: {e}", req),
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn worker(rx: mpsc::Receiver<FtCmd>) {
     let mut cfg_neutral_snapshot: Option<Vec<f32>> = with_config(|c| c.neutral.clone()).flatten();
     let mut capturing: Option<Vec<[f32; 52]>> = None;
@@ -575,29 +730,14 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
         let want_name = cams.get(selected).cloned().unwrap_or_default();
         if cam.is_none() || (!want_name.is_empty() && want_name != cam_name) {
             cam = None;
-            let index = nokhwa::utils::CameraIndex::Index(selected as u32);
-            let fmt = nokhwa::utils::CameraFormat::new_from(
-                640,
-                480,
-                nokhwa::utils::FrameFormat::MJPEG,
-                30,
-            );
-            let requested =
-                nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(
-                    nokhwa::utils::RequestedFormatType::Closest(fmt),
-                );
-            match nokhwa::Camera::new(index, requested) {
-                Ok(mut c) => match c.open_stream() {
-                    Ok(()) => {
-                        cam_name = want_name.clone();
-                        cam = Some(c);
-                        last_error.clear();
-                    }
-                    Err(e) => {
-                        last_error = format!("camera open failed: {e}");
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                },
+            // Resolve the device by name against a fresh enumeration — the UI's
+            // list position goes stale when virtual cams appear/disappear.
+            match camera_open_desired(&want_name) {
+                Ok(c) => {
+                    cam_name = want_name.clone();
+                    cam = Some(c);
+                    last_error.clear();
+                }
                 Err(e) => {
                     last_error = format!("camera unavailable: {e}");
                     if let Ok(mut s) = STATUS.lock() {
@@ -682,13 +822,14 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
         let result = analyze_frame(sessions_ref, &rgb, fres_w, fres_h);
         let infer_ms = t_start.elapsed().as_secs_f32() * 1000.0;
 
-        let (bs_raw, ear_l, ear_r, face_found) = match result {
+        let (bs_raw, ear_l, ear_r, face_found, face_box_src) = match result {
             Ok(r) => r,
             Err(e) => {
                 last_error = e;
-                ([0.0; 52], None, None, false)
+                ([0.0; 52], None, None, false, None)
             }
         };
+        publish_preview(&rgb, fres_w, fres_h, face_box_src, face_found);
 
         // Neutral calibration capture (averages ~20 detected-face frames).
         if let Some(fold) = capturing.as_mut() {
@@ -899,8 +1040,9 @@ struct Face {
     kps: [[f32; 2]; 5],
 }
 
-/// Blendshape scores + per-eye EAR log-odds + whether a face was found.
-type FrameResult = ([f32; 52], Option<f32>, Option<f32>, bool);
+/// Blendshape scores + per-eye EAR log-odds + whether a face was found +
+/// face box in full-frame pixels (for the preview overlay).
+type FrameResult = ([f32; 52], Option<f32>, Option<f32>, bool, Option<[f32; 4]>);
 
 fn analyze_frame(
     s: &mut Sessions,
@@ -928,7 +1070,7 @@ fn analyze_frame(
     let faces = yunet_detect(s, &canvas)?;
 
     let Some(face) = faces.first().cloned() else {
-        return Ok(([0.0; 52], None, None, false));
+        return Ok(([0.0; 52], None, None, false, None));
     };
     let to_src = |v: f32| v / scale;
 
@@ -965,11 +1107,11 @@ fn analyze_frame(
             landmarks.copy_from_slice(lms);
             break;
         } else {
-            return Ok(([0.0; 52], None, None, false));
+            return Ok(([0.0; 52], None, None, false, None));
         }
     }
     if presence < MIN_PRESENCE {
-        return Ok(([0.0; 52], None, None, false));
+        return Ok(([0.0; 52], None, None, false, None));
     }
 
     // ── Eye state: EAR + blink blendshape (Pelli ear3/eye1) ──────────────
@@ -988,7 +1130,13 @@ fn analyze_frame(
     }
     let scores = blendshapes_run(s, &points)?;
 
-    Ok((scores, logit_l, logit_r, true))
+    let face_box = [
+        to_src(face.x),
+        to_src(face.y),
+        to_src(face.w),
+        to_src(face.h),
+    ];
+    Ok((scores, logit_l, logit_r, true, Some(face_box)))
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -1653,6 +1801,76 @@ mod tests {
         assert_eq!(buf.len() % 4, 0);
         assert!(osc_message_addr_is(&buf, "/avatar/parameters/FT/v2/JawX"));
         assert!(!osc_message_addr_is(&buf, "/avatar/parameters/FT/v2/JawY"));
+    }
+
+    /// Production path probe: DML sessions exactly like the worker builds them.
+    #[test]
+    fn production_sessions_build() {
+        let dir = resolve_model_dir().expect("models dir (run from repo root)");
+        let s = load_sessions(&dir).unwrap_or_else(|e| panic!("load_sessions: {e}"));
+        eprintln!("PROBE [FaceTrack] sessions backend = {}", s.backend);
+        drop(s);
+    }
+
+    /// Enumerate with nokhwa's own CameraIndex values (position != MF index?).
+    #[test]
+    fn enumeration_indices() {
+        reenumerate_cameras();
+        let list = nokhwa::query(nokhwa::utils::ApiBackend::MediaFoundation)
+            .expect("nokhwa query failed");
+        for c in list.iter() {
+            eprintln!("IDX [{:?}] {} -> {:?}", c.index(), c.human_name(), c.description());
+        }
+   }
+
+    /// Production camera path probe: nokhwa MSMF open+frame exactly like the worker.
+    #[test]
+    fn camera_opens_and_delivers_msmf() {
+        reenumerate_cameras();
+        let cams = cameras();
+        eprintln!("PROBE [FaceTrack] cameras: {cams:?}");
+        assert!(!cams.is_empty(), "no cameras enumerated");
+        // Production open path: name resolve + format ladder, first working device.
+        // Hardware can transiently refuse streaming right after prior sessions
+        // (0xC00D3704) — the worker retries; the probe retries the same way.
+        let mut last_err = String::new();
+        for attempt in 0..4u32 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            let mut last = String::new();
+            let mut opened: Option<(nokhwa::Camera, String)> = None;
+            for name in cams.iter() {
+                match camera_open_desired(name) {
+                    Ok(c) => {
+                        opened = Some((c, name.clone()));
+                        break;
+                    }
+                    Err(e) => last = format!("{name}: {e}"),
+                }
+            }
+            let Some((mut cam, name)) = opened else {
+                last_err = format!("open attempt {attempt}: {last}");
+                continue;
+            };
+            match cam.frame() {
+                Ok(frame) => {
+                    eprintln!(
+                        "PROBE [FaceTrack] {name}: frame {}x{} decoded {:?} (attempt {attempt})",
+                        frame.resolution().width(),
+                        frame.resolution().height(),
+                        frame.source_frame_format()
+                    );
+                    let _ = last_err;
+                    return;
+                }
+                Err(e) => {
+                    last_err = format!("frame attempt {attempt}: {e}");
+                    drop(cam);
+                }
+            }
+        }
+        panic!("camera never delivered a frame; last: {last_err}");
     }
 
     #[test]
