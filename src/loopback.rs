@@ -542,11 +542,17 @@ pub fn feedback_value(key: &str) -> Option<f32> {
 }
 
 fn feedback_thread() {
-    let sock = match UdpSocket::bind("127.0.0.1:9001") {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[ShaderAudio] feedback listener: {e}");
-            return;
+    // 9001 is also VRChat's OSCQuery TCP port and can be held by another
+    // instance/app — bind failure must NOT be terminal, or the VRChat
+    // Feedback card would show "no echo" for the rest of the app's life.
+    // Retry with backoff until the port frees up.
+    let sock = loop {
+        match UdpSocket::bind("127.0.0.1:9001") {
+            Ok(s) => break s,
+            Err(e) => {
+                eprintln!("[ShaderAudio] feedback listener: {e} — retrying in 5s");
+                std::thread::sleep(Duration::from_secs(5));
+            }
         }
     };
     let mut buf = [0u8; 4096];
