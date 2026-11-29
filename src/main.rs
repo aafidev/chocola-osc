@@ -12,11 +12,12 @@ mod theme;
 mod style;
 mod assets;
 mod secrets;
-mod loopback;
-
 mod utils {
     pub mod process;
 }
+
+mod ft;
+mod loopback;
 
 use eframe::egui;
 use dotenv;
@@ -39,6 +40,8 @@ fn main() -> eframe::Result<()> {
     vr_overlay::spawn();
     // Desktop audio → OSC for the Perplexity shader Voice path.
     loopback::spawn();
+    // Webcam face tracking → OSC (idles until enabled in the UI).
+    ft::spawn();
 
     let icon = load_window_icon();
     let options = eframe::NativeOptions {

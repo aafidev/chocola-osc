@@ -1,6 +1,6 @@
 [package]
 name = "Chocola"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["Aayuri"]
@@ -46,16 +46,31 @@ rfd = "0.14.0"
 vrchatapi = "1.19.4"
 serde = { version = "1.0.197", features = ["derive"] }
 reqwest = { version = "0.12.3", features = ["blocking", "json", "cookies"] }
-openweathermap_lib = "0.1.0-pre.3"
 sha2 = "0.10.8"
 serde_json = "1.0.116"
-image = { version = "0.24", features = ["jpeg", "png"] }
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
 lazy_static = "1.4.0"
 crossbeam-channel = "0.5.11"
 axum = "0.7.4"
 openvr = { git = "https://github.com/rust-openvr/rust-openvr" }
 openvr_sys = "2.1.4"
 ab_glyph = "0.2"
+
+# Face tracking: camera + ONNX models
+nokhwa = { version = "0.10.11", features = ["input-msmf"] }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+    "std",
+    "load-dynamic",
+    "directml",
+] }
+ndarray = "0.16"
+flate2 = "1.0.30"
+tar = "0.4.41"
+
+# Toolchain pins: newest crc32fast/zerocopy use AVX-512 intrinsics our
+# rustc 1.89.0-nightly (2025-05-16) can't compile.
+crc32fast = "=1.5.0"
+zerocopy = "=0.8.25"
 
 [build-dependencies]
 winres = "0.1.12"
