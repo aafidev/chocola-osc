@@ -1287,6 +1287,7 @@ impl eframe::App for AppMonitor {
                     .inner_margin(egui::Margin::same(18.0)),
             )
             .show(ctx, |ui| {
+                crate::ft::set_preview_wanted(false);
                 match self.selected_section {
                     // ── Home ──────────────────────────────────────────────────
                     MenuSection::Home => {
@@ -1367,6 +1368,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Face Track ───────────────────────────────────────────
                     MenuSection::FaceTrack => {
+                        crate::ft::set_preview_wanted(true);
                         let ft = crate::ft::status();
                         ui.label(section_heading("\u{f0c7a}  Face Track", theme.accent));
                         ui.add_space(2.0);

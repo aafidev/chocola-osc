@@ -34,6 +34,11 @@ use nokhwa::FormatDecoder;
 
 const OSC_TARGET: &str = "127.0.0.1:9000";
 const SEND_HZ: f32 = 30.0;
+/// Full YuNet detection runs every Nth frame; mesh+blendshapes track on the
+/// cached crop in between (Nyades/MediaPipe-style pipeline).
+const DETECT_EVERY: u32 = 4;
+/// Preview publishes at frame_rate / PREVIEW_EVERY.
+const PREVIEW_EVERY: u32 = 2;
 const MODEL_FILES: [&str; 3] = [
     "face_detection_yunet_2023mar.onnx",
     "face_landmarks_detector_Nx3x256x256.onnx",
@@ -179,6 +184,45 @@ fn publish_preview(rgb: &[u8], w: u32, h: u32, face_box: Option<[f32; 4]>, face:
             face,
             box_n,
         });
+    }
+}
+
+static PREVIEW_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// The UI calls this when the Face Track panel is/isn't visible so the worker
+/// skips preview downsampling entirely while nobody is watching.
+pub fn set_preview_wanted(on: bool) {
+    PREVIEW_WANTED.store(on, Ordering::Relaxed);
+}
+
+/// Per-worker tracking state between frames (caches + reusable buffers).
+struct TrackState {
+    frame_idx: u32,
+    /// Last good mesh crop, in full-frame pixels. None = need (re)detection.
+    cache: Option<Crop>,
+    /// Last known face box (full-frame px) for the preview overlay.
+    cache_box: Option<[f32; 4]>,
+    /// Mesh lost the face inside its crop → force a fresh detection next frame.
+    force_detect: bool,
+    /// Downsampled BGR canvas for YuNet + the (w,h) it was built for.
+    canvas: Vec<f32>,
+    canvas_key: (u32, u32),
+    mesh_input: Vec<f32>,
+    points: Vec<f32>,
+}
+
+impl TrackState {
+    fn new() -> Self {
+        TrackState {
+            frame_idx: 0,
+            cache: None,
+            cache_box: None,
+            force_detect: true,
+            canvas: Vec::new(),
+            canvas_key: (0, 0),
+            mesh_input: Vec::new(),
+            points: vec![0.0; 2 * SUBSET.len()],
+        }
     }
 }
 
@@ -661,6 +705,11 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
     let mut smoothing_state: HashMap<String, f32> = HashMap::new();
     let mut last_error = String::new();
     let mut avatar_listener: Option<UdpSocket> = None;
+    let mut track = TrackState::new();
+    let mut osc_paths: Vec<String> = vec![String::new(); FT_V2_PARAMS.len()];
+    let mut fps_ema: f32 = 0.0;
+    let mut infer_ema: f32 = 0.0;
+    let mut face_seen = false;
 
     let socket = UdpSocket::bind("0.0.0.0:0").ok();
 
@@ -819,7 +868,8 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
         let Some(sessions_ref) = sessions.as_mut() else {
             continue;
         };
-        let result = analyze_frame(sessions_ref, &rgb, fres_w, fres_h);
+        face_seen = false;
+        let result = analyze_frame_tracked(sessions_ref, &rgb, fres_w, fres_h, &mut track);
         let infer_ms = t_start.elapsed().as_secs_f32() * 1000.0;
 
         let (bs_raw, ear_l, ear_r, face_found, face_box_src) = match result {
@@ -829,7 +879,11 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
                 ([0.0; 52], None, None, false, None)
             }
         };
-        publish_preview(&rgb, fres_w, fres_h, face_box_src, face_found);
+        infer_ema = infer_ema.mul_add(0.9, infer_ms * 0.1);
+        face_seen |= face_found;
+        if PREVIEW_WANTED.load(Ordering::Relaxed) && track.frame_idx % PREVIEW_EVERY == 0 {
+            publish_preview(&rgb, fres_w, fres_h, face_box_src.or(track.cache_box), face_found);
+        }
 
         // Neutral calibration capture (averages ~20 detected-face frames).
         if let Some(fold) = capturing.as_mut() {
@@ -904,19 +958,22 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
             if v2 {
                 // The extracted Nyades table drives sending: every FT/v2 param
                 // is written each frame (compute_v2_params guarantees all keys).
-                for name in FT_V2_PARAMS.iter().copied() {
+                // Paths are pre-built once and reused — no per-frame allocs.
+                for (i, name) in FT_V2_PARAMS.iter().copied().enumerate() {
                     if let Some(val) = smoothing_state.get(name) {
-                        let path = format!("/avatar/parameters/FT/v2/{name}");
-                        if allows(&path) {
-                            send_f(path, *val);
+                        let path = &mut osc_paths[i];
+                        if path.is_empty() {
+                            *path = format!("/avatar/parameters/FT/v2/{name}");
+                        }
+                        if allows(path) {
+                            send_f(path.clone(), *val);
                         }
                     }
                 }
             }
 
             if legacy {
-                let v2map: HashMap<String, f32> = smoothing_state.clone();
-                let legacy_vals = eval_legacy_params(&v2map);
+                let legacy_vals = eval_legacy_params(&smoothing_state);
                 for (name, val) in legacy_vals {
                     let path = format!("/avatar/parameters/{name}");
                     if allows(&path) {
@@ -927,7 +984,8 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
         }
 
         // ── Status ───────────────────────────────────────────────────────
-        let fps = 1.0 / t_start.elapsed().as_secs_f32().max(1.0 / 240.0);
+        let instant_fps = 1.0 / t_start.elapsed().as_secs_f32().max(1.0 / 240.0);
+        fps_ema = fps_ema.mul_add(0.9, instant_fps * 0.1);
         let legacy_count = with_config(|c| c.protocol_legacy)
             .unwrap_or(true)
             .then(|| legacy_formulas().len())
@@ -939,8 +997,8 @@ fn worker(rx: mpsc::Receiver<FtCmd>) {
                 .map(|s| s.backend.clone())
                 .unwrap_or_default(),
             camera: cam_name.clone(),
-            fps,
-            infer_ms,
+            fps: fps_ema,
+            infer_ms: infer_ema,
             face_detected: face_found,
             params_sent: sent,
             osc_query: match osc_query_params.as_ref() {
@@ -1044,75 +1102,114 @@ struct Face {
 /// face box in full-frame pixels (for the preview overlay).
 type FrameResult = ([f32; 52], Option<f32>, Option<f32>, bool, Option<[f32; 4]>);
 
-fn analyze_frame(
+fn analyze_frame_tracked(
     s: &mut Sessions,
     rgb: &[u8],
     w: u32,
     h: u32,
+    st: &mut TrackState,
 ) -> Result<FrameResult, String> {
-    // ── YuNet: scale so the long side is 640, canvas 640×640, BGR planes ──
-    let long = w.max(h) as f32;
-    let scale = 640.0 / long;
-    let sw = (w as f32 * scale) as usize;
-    let sh = (h as f32 * scale) as usize;
-    let mut canvas = vec![0f32; 3 * 640 * 640]; // B, G, R planes, 0..255
-    for y in 0..sh {
-        let sy = ((y as f32 / scale) as usize).min(h as usize - 1);
-        for x in 0..sw {
-            let sx = ((x as f32 / scale) as usize).min(w as usize - 1);
-            let pi = (sy * w as usize + sx) * 3;
-            let ci = y * 640 + x;
-            canvas[ci] = rgb[pi + 2] as f32; // B
-            canvas[640 * 640 + ci] = rgb[pi + 1] as f32; // G
-            canvas[2 * 640 * 640 + ci] = rgb[pi] as f32; // R
+    let frame_idx = st.frame_idx;
+    st.frame_idx = st.frame_idx.wrapping_add(1);
+    let detect = st.force_detect || st.cache.is_none() || frame_idx % DETECT_EVERY == 0;
+
+    // ── YuNet canvas: build only on detect frames (and resize-changes) ──
+    if detect {
+        let long = w.max(h) as f32;
+        let scale = 640.0 / long;
+        let sw = (w as f32 * scale) as usize;
+        let sh = (h as f32 * scale) as usize;
+        if st.canvas_key != (w, h) {
+            st.canvas = vec![0f32; 3 * 640 * 640];
+            st.canvas_key = (w, h);
+        } else {
+            // Only the live area needs clearing (canvas beyond sw/sh stays 0).
+            for v in st.canvas.iter_mut() {
+                *v = 0.0;
+            }
+        }
+        for y in 0..sh {
+            let sy = ((y as f32 / scale) as usize).min(h as usize - 1);
+            // Planes are contiguous 640*640 runs — borrow each once via split.
+            let (plane_b, rest) = st.canvas.split_at_mut(640 * 640);
+            let (plane_g, plane_r) = rest.split_at_mut(640 * 640);
+            let b_row = &mut plane_b[y * 640..(y + 1) * 640];
+            let g_row = &mut plane_g[y * 640..(y + 1) * 640];
+            let r_row = &mut plane_r[y * 640..(y + 1) * 640];
+            for x in 0..sw {
+                let sx = ((x as f32 / scale) as usize).min(w as usize - 1);
+                let s = &rgb[((sy * w as usize + sx)) * 3..];
+                b_row[x] = s[2] as f32;
+                g_row[x] = s[1] as f32;
+                r_row[x] = s[0] as f32;
+            }
+        }
+        let faces = yunet_detect(s, &st.canvas)?;
+        if let Some(face) = faces.first() {
+            let to_src = |v: f32| v / scale;
+            let [r_, l_] = [face.kps[0], face.kps[1]];
+            st.cache = Some(Crop {
+                cx: to_src(face.x + face.w / 2.0),
+                cy: to_src(face.y + face.h / 2.0),
+                side: to_src(CROP_SCALE * face.w.max(face.h)),
+                angle: (l_[1] - r_[1]).atan2(l_[0] - r_[0]),
+            });
+            st.cache_box = Some([
+                to_src(face.x),
+                to_src(face.y),
+                to_src(face.w),
+                to_src(face.h),
+            ]);
+        } else {
+            st.cache = None;
+            st.cache_box = None;
+            return Ok(([0.0; 52], None, None, false, None));
         }
     }
-    let faces = yunet_detect(s, &canvas)?;
 
-    let Some(face) = faces.first().cloned() else {
+    let Some(crop) = st.cache.as_ref().copied() else {
         return Ok(([0.0; 52], None, None, false, None));
     };
-    let to_src = |v: f32| v / scale;
 
-    // ── Mesh crop: 1.3× box, eye line level (canvas px → source px) ──────
-    let [r, l] = [face.kps[0], face.kps[1]];
-    let mut crop = Crop {
-        cx: to_src(face.x + face.w / 2.0),
-        cy: to_src(face.y + face.h / 2.0),
-        side: to_src(CROP_SCALE * face.w.max(face.h)),
-        angle: (l[1] - r[1]).atan2(l[0] - r[0]),
-    };
-
-    // Up to 2 mesh passes: the second re-crops tilted heads along the mesh's
-    // own eye line. If the re-crop loses the face, keep the first reading.
+    // ── Mesh passes on the (cached or fresh) crop ────────────────────────
     let mut presence = 0.0f32;
     let mut landmarks = vec![0f32; 3 * 478];
     let mut first_good: Option<(Vec<f32>, f32)> = None;
+    let mut crop_now = crop;
     for _pass in 0..2 {
-        let mut input = vec![0f32; 3 * 256 * 256];
-        sample_crop_chw(rgb, w, h, &crop, &mut input);
-        let (lms_arr, pres_logit) = mesh_run(s, &input)?;
+        st.mesh_input.clear();
+        st.mesh_input.resize(3 * 256 * 256, 0.0);
+        sample_crop_chw(rgb, w, h, &crop_now, &mut st.mesh_input);
+        let (lms_arr, pres_logit) = mesh_run(s, &st.mesh_input)?;
         presence = sigmoid(pres_logit);
         if presence >= MIN_PRESENCE {
             landmarks.copy_from_slice(&lms_arr[..3 * 478]);
             if first_good.is_none() {
                 first_good = Some((landmarks.clone(), presence));
             }
-            match crop_refined(&crop, &landmarks) {
-                Some(next) => crop = next,
+            match crop_refined(&crop_now, &landmarks) {
+                Some(next) => {
+                    crop_now = next;
+                    // Only run the 2nd pass when this is a detect frame
+                    // (skip on track frames — cheap, presence is high).
+                    if frame_idx % DETECT_EVERY != 0 {
+                        break;
+                    }
+                }
                 None => break,
             }
         } else if let Some((lms, _)) = first_good.as_ref() {
-            // re-crop lost the face: keep the first reading
             landmarks.copy_from_slice(lms);
             break;
         } else {
+            // Crop drifted off the face (classic when tracking without
+            // detection) — force a real detection next frame.
+            st.cache = None;
+            st.force_detect = true;
             return Ok(([0.0; 52], None, None, false, None));
         }
     }
-    if presence < MIN_PRESENCE {
-        return Ok(([0.0; 52], None, None, false, None));
-    }
+    st.force_detect = false;
 
     // ── Eye state: EAR + blink blendshape (Pelli ear3/eye1) ──────────────
     let (ear_r_val, w_r) = ear_of(&landmarks, &RIGHT_EYE);
@@ -1123,20 +1220,13 @@ fn analyze_frame(
     let logit_l = left_visible.then(|| (ear_l_val - EAR_CENTER) / EAR_SCALE);
 
     // ── Blendshapes from the 146-point subset ────────────────────────────
-    let mut points = [0f32; 2 * SUBSET.len()];
     for (k, i) in SUBSET.iter().enumerate() {
-        points[2 * k] = landmarks[3 * i];
-        points[2 * k + 1] = landmarks[3 * i + 1];
+        st.points[2 * k] = landmarks[3 * i];
+        st.points[2 * k + 1] = landmarks[3 * i + 1];
     }
-    let scores = blendshapes_run(s, &points)?;
+    let scores = blendshapes_run(s, st.points.as_slice().try_into().expect("points shape"))?;
 
-    let face_box = [
-        to_src(face.x),
-        to_src(face.y),
-        to_src(face.w),
-        to_src(face.h),
-    ];
-    Ok((scores, logit_l, logit_r, true, Some(face_box)))
+    Ok((scores, logit_l, logit_r, true, st.cache_box))
 }
 
 fn sigmoid(x: f32) -> f32 {
