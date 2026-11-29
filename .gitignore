@@ -1,1 +1,19 @@
+# Build
 /target
+/target2
+output/
+
+# Secrets & session data
+.spotify_api_key
+.spotify_token_cache.json
+.vrchat_auth
+.weather_api_key
+spotify_api_key.json
+.env
+
+# ML models (downloaded at runtime / fetched for dev)
+models/
+*.onnx
+
+# IDE
+.idea/
