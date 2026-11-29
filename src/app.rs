@@ -44,7 +44,6 @@ pub enum MenuSection {
     YtDl,
     VRChat,
     ShaderAudio,
-    FaceTrack,
 }
 
 /// Rich data sent from the main thread to the Discord RPC worker.
@@ -1168,7 +1167,6 @@ impl eframe::App for AppMonitor {
                 let nav_items: &[(MenuSection, &str)] = &[
                     (MenuSection::Home,         "󰋜  Home"),
                     (MenuSection::VRChat,       "󰋎  VRChat"),
-                    (MenuSection::FaceTrack,    "\u{f0c7a}  Face Track"),
                     (MenuSection::ShaderAudio, "󰎈  Shader Audio"),
                     (MenuSection::Apps,         "󰍹  Apps"),
                     (MenuSection::Joystick,     "󰊖  Joystick"),
@@ -1287,7 +1285,6 @@ impl eframe::App for AppMonitor {
                     .inner_margin(egui::Margin::same(18.0)),
             )
             .show(ctx, |ui| {
-                crate::ft::set_preview_wanted(false);
                 match self.selected_section {
                     // ── Home ──────────────────────────────────────────────────
                     MenuSection::Home => {
@@ -1364,222 +1361,6 @@ impl eframe::App for AppMonitor {
                                     .color(egui::Color32::from_rgb(95, 105, 145)),
                             );
                         });
-                    }
-
-                    // ── Face Track ───────────────────────────────────────────
-                    MenuSection::FaceTrack => {
-                        crate::ft::set_preview_wanted(true);
-                        let ft = crate::ft::status();
-                        ui.label(section_heading("\u{f0c7a}  Face Track", theme.accent));
-                        ui.add_space(2.0);
-                        ui.label(label_dim("Webcam face tracking → VRChat over OSC. VRCFT v2 (Unified Expressions) + legacy params, no VRCFT app needed. FT-patched avatars only."));
-                        ui.add_space(10.0);
-
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("TRACKING"));
-                                    ui.add_space(4.0);
-                                    let mut on = crate::ft::enabled();
-                                    if switch(ui, &mut on, "Send face tracking to VRChat").changed() {
-                                        crate::ft::set_enabled(on);
-                                    }
-                                    ui.add_space(6.0);
-                                    let state_color = if ft.running {
-                                        if ft.face_detected {
-                                            egui::Color32::from_rgb(80, 210, 100)
-                                        } else {
-                                            egui::Color32::from_rgb(255, 180, 60)
-                                        }
-                                    } else {
-                                        theme.text_muted
-                                    };
-                                    ui.horizontal(|ui| {
-                                        if ft.running {
-                                            ui.label(egui::RichText::new(if ft.face_detected {
-                                                "● Face detected"
-                                            } else {
-                                                "● No face"
-                                            }).color(state_color).size(13.0));
-                                        }
-                                        ui.label(label_dim(format!(
-                                            "{:.0} fps · {:.1} ms infer · {} params",
-                                            ft.fps, ft.infer_ms, ft.params_sent
-                                        )));
-                                    });
-                                    if !ft.error.is_empty() {
-                                        ui.add_space(4.0);
-                                        ui.label(egui::RichText::new(format!("⚠ {}", ft.error))
-                                            .color(egui::Color32::from_rgb(255, 120, 120)).size(13.0));
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.label(label_dim(format!(
-                                        "{} · {}",
-                                        if ft.model_backend.is_empty() { String::from("models not loaded") } else { ft.model_backend.clone() },
-                                        ft.osc_query
-                                    )));
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("CAMERA"));
-                                    ui.add_space(4.0);
-                                    let cams = crate::ft::cameras();
-                                    let mut selected = crate::ft::camera_selected();
-                                    if cams.is_empty() {
-                                        ui.label(label_dim("No cameras found"));
-                                    } else {
-                                        if selected >= cams.len() {
-                                            selected = 0;
-                                        }
-                                        let labels: Vec<String> = cams.iter().map(|n| {
-                                            let marker = if cams[selected] == *n { "" } else { "" };
-                                            format!("{n}{marker}")
-                                        }).collect();
-                                        let mut choice = selected;
-                                        egui::ComboBox::from_id_source("ft_camera_combo")
-                                            .selected_text(labels.get(choice).map(|s| s.as_str()).unwrap_or("Default"))
-                                            .show_ui(ui, |ui| {
-                                                for (i, label) in labels.iter().enumerate() {
-                                                    ui.selectable_value(&mut choice, i, label);
-                                                }
-                                            });
-                                        if choice != selected {
-                                            crate::ft::set_camera(choice);
-                                        }
-                                        if ft.running && !ft.camera.is_empty() {
-                                            ui.label(label_dim(format!("Using: {}", ft.camera)));
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("CALIBRATION"));
-                                    ui.add_space(4.0);
-                                    if ft.capturing {
-                                        ui.label(egui::RichText::new("Capturing neutral face — look straight at the camera, relax your expression…")
-                                            .color(theme.accent).size(13.0));
-                                    } else if ft.calibrated {
-                                        ui.label(label_dim("Neutral face calibrated."));
-                                    } else {
-                                        ui.label(label_dim("Not calibrated — expressions are relative to model defaults."));
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Record neutral face").clicked() {
-                                            crate::ft::capture_neutral();
-                                        }
-                                        if ft.calibrated && ui.button("Clear calibration").clicked() {
-                                            crate::ft::clear_neutral();
-                                        }
-                                    });
-                                    ui.add_space(8.0);
-                                    let mut sm = crate::ft::smoothing();
-                                    ui.label(label_dim("Smoothing"));
-                                    let sm_text = if sm <= 0.01 { "off".to_string() } else { format!("{:.0}%", sm * 100.0) };
-                                    if ui
-                                        .add(egui::Slider::new(&mut sm, 0.0..=1.0).text(sm_text))
-                                        .changed()
-                                    {
-                                        crate::ft::set_smoothing(sm);
-                                    }
-                                });
-                                ui.add_space(10.0);
-
-                                // Camera preview (worker publishes RGBA; we only
-                                // upload the texture — decode stays off the UI thread).
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("PREVIEW"));
-                                    ui.add_space(4.0);
-                                    match crate::ft::preview_snapshot() {
-                                        Some((rgba, w, h, face, box_n)) => {
-                                            // Re-upload only when the frame stamp changed
-                                            // — load_texture replaces the same handle
-                                            // name, so no texture churn.
-                                            let stamp = crate::ft::preview_stamp();
-                                            let tex = match ui
-                                                .ctx()
-                                                .data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("ft_preview_tex")))
-                                            {
-                                                Some(t) if ui
-                                                    .ctx()
-                                                    .data(|d| d.get_temp::<u64>(egui::Id::new("ft_preview_stamp")))
-                                                    == Some(stamp) => t,
-                                                _ => {
-                                                    let color = egui::ColorImage::from_rgba_unmultiplied(
-                                                        [w as usize, h as usize],
-                                                        &rgba,
-                                                    );
-                                                    let handle = ui.ctx().load_texture(
-                                                        "ft_preview",
-                                                        color,
-                                                        egui::TextureOptions::LINEAR,
-                                                    );
-                                                    ui.ctx().data_mut(|d| {
-                                                        d.insert_temp(egui::Id::new("ft_preview_tex"), handle.clone());
-                                                        d.insert_temp(egui::Id::new("ft_preview_stamp"), stamp);
-                                                    });
-                                                    handle
-                                                }
-                                            };
-                                            let size = egui::vec2(w as f32, h as f32);
-                                            let (resp, painter) =
-                                                ui.allocate_painter(size, egui::Sense::hover());
-                                            painter.image(
-                                                tex.id(),
-                                                resp.rect,
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(0.0, 0.0),
-                                                    egui::pos2(1.0, 1.0),
-                                                ),
-                                                egui::Color32::WHITE,
-                                            );
-                                            if face {
-                                                if let Some([nx, ny, nw, nh]) = box_n {
-                                                    let r = egui::Rect::from_min_size(
-                                                        egui::pos2(
-                                                            resp.rect.left() + nx * size.x,
-                                                            resp.rect.top() + ny * size.y,
-                                                        ),
-                                                        egui::vec2(nw * size.x, nh * size.y),
-                                                    );
-                                                    painter.rect_stroke(
-                                                        r,
-                                                        4.0,
-                                                        egui::Stroke::new(2.0, egui::Color32::from_rgb(80, 210, 100)),
-                                                    );
-                                                }
-                                                ui.label(label_dim("Face locked — tracking"));
-                                            } else {
-                                                ui.label(label_dim("No face in view"));
-                                            }
-                                        }
-                                        None => {
-                                            ui.label(label_dim(
-                                                "Preview starts with tracking — enable it above.",
-                                            ));
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("PROTOCOL"));
-                                    ui.add_space(4.0);
-                                    let mut v2 = crate::ft::protocol_v2();
-                                    if switch(ui, &mut v2, "VRCFT v2 / Unified Expressions (FT/v2 params)").changed() {
-                                        crate::ft::set_protocol_v2(v2);
-                                    }
-                                    let mut legacy = crate::ft::protocol_legacy();
-                                    if switch(ui, &mut legacy, &format!("Legacy VRCFT params ({})", if ft.legacy_count > 0 { format!("{} params", ft.legacy_count) } else { "formula table".to_string() })).changed() {
-                                        crate::ft::set_protocol_legacy(legacy);
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.label(label_dim("Both families only send parameters the equipped avatar actually registers (OSCQuery)."));
-                                });
-                            });
                     }
 
                     // ── Shader Audio ─────────────────────────────────────────

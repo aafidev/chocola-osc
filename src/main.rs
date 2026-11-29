@@ -16,7 +16,6 @@ mod utils {
     pub mod process;
 }
 
-mod ft;
 mod loopback;
 
 use eframe::egui;
@@ -41,7 +40,6 @@ fn main() -> eframe::Result<()> {
     // Desktop audio → OSC for the Perplexity shader Voice path.
     loopback::spawn();
     // Webcam face tracking → OSC (idles until enabled in the UI).
-    ft::spawn();
 
     let icon = load_window_icon();
     let options = eframe::NativeOptions {
