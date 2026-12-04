@@ -7,6 +7,8 @@ mod weather;
 mod media;
 mod vrchat_api;
 mod vr_overlay;
+mod playspace;
+mod chatbox;
 mod discord_ipc;
 mod theme;
 mod style;

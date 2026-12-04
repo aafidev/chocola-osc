@@ -17,9 +17,20 @@ pub fn send_osc(addr: &str, args: Vec<OscType>) {
 }
 
 pub fn send_message_to_chat(message: &str) {
+    send_chatbox(message, true);
+}
+
+/// `/chatbox/input s b n`: text, send immediately (skip the keyboard), and
+/// whether VRChat plays the notification sound. Live updates pass `notify =
+/// false` so a status ticking every few seconds doesn't ping everyone nearby.
+pub fn send_chatbox(message: &str, notify: bool) {
     send_osc(
         "/chatbox/input",
-        vec![OscType::String(message.to_string()), OscType::Bool(true)],
+        vec![
+            OscType::String(message.to_string()),
+            OscType::Bool(true),
+            OscType::Bool(notify),
+        ],
     );
 }
 

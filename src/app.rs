@@ -44,6 +44,8 @@ pub enum MenuSection {
     YtDl,
     VRChat,
     ShaderAudio,
+    Chatbox,
+    Playspace,
 }
 
 /// Rich data sent from the main thread to the Discord RPC worker.
@@ -195,11 +197,12 @@ pub struct AppMonitor {
     // Media Session (Windows SMTC)
     pub media_info: Option<crate::media::MediaInfo>,
     media_update_receiver: Option<std::sync::mpsc::Receiver<Option<crate::media::MediaInfo>>>,
-    pub media_osc_enabled: bool,
-    #[allow(dead_code)]
 
-    last_media_osc_send: Instant,
-    media_last_title: String,
+    // Chatbox now-playing status (template + live sender)
+    chatbox: crate::chatbox::Settings,
+    /// Last text sent to the chatbox ("" = cleared / nothing sent).
+    chatbox_last_sent: String,
+    chatbox_last_send: Instant,
 }
 
 pub struct YouTubeVideo {
@@ -697,11 +700,11 @@ impl Default for AppMonitor {
 
             media_info: None,
             media_update_receiver: Some(media_receiver),
-            media_osc_enabled: false,
-            last_media_osc_send: Instant::now()
+            chatbox: crate::chatbox::Settings::load(),
+            chatbox_last_sent: String::new(),
+            chatbox_last_send: Instant::now()
                 .checked_sub(Duration::from_secs(60))
                 .unwrap_or_else(Instant::now),
-            media_last_title: String::new(),
 
         }
     }
@@ -827,6 +830,10 @@ impl eframe::App for AppMonitor {
                 apps: self.app_list.clone(),
                 spotify_playing: self.spotify_is_playing,
                 spotify_progress,
+                chatbox_text: self
+                    .current_track()
+                    .map(|tr| crate::chatbox::render(&self.chatbox.template, &tr))
+                    .unwrap_or_default(),
             });
         }
 
@@ -1151,21 +1158,11 @@ impl eframe::App for AppMonitor {
         // Media Session updates
         if let Some(rx) = &self.media_update_receiver {
             if let Ok(info) = rx.try_recv() {
-                if let Some(ref m) = info {
-                    // Auto-send to OSC when track changes
-                    if self.media_osc_enabled && m.title != self.media_last_title {
-                        let msg = if m.artist.is_empty() {
-                            format!("♪ {}", m.title)
-                        } else {
-                            format!("♪ {} — {}", m.title, m.artist)
-                        };
-                        send_message_to_chat(&msg);
-                        self.media_last_title = m.title.clone();
-                    }
-                }
                 self.media_info = info;
             }
         }
+
+        self.tick_live_chatbox();
 
         // ── Top panel ─────────────────────────────────────────────────────────
         egui::TopBottomPanel::top("top_panel")
@@ -1275,6 +1272,8 @@ impl eframe::App for AppMonitor {
                     (MenuSection::Joystick,     "󰊖  Joystick"),
                     (MenuSection::Spotify,      "󰓇  Spotify"),
                     (MenuSection::MediaSession, "󰝚  Media"),
+                    (MenuSection::Chatbox,      "󰍩  Chatbox"),
+                    (MenuSection::Playspace,    "󰹹  Playspace"),
                     (MenuSection::Clock,        "󰥔  Clock"),
                     (MenuSection::YtDl,         "󰗃  yt-dl"),
                 ];
@@ -1332,6 +1331,8 @@ impl eframe::App for AppMonitor {
             )
             .show(ctx, |ui| {
                 match self.selected_section {
+                    MenuSection::Chatbox => self.chatbox_page(ui),
+                    MenuSection::Playspace => playspace_page(ui),
                     // ── Home ──────────────────────────────────────────────────
                     MenuSection::Home => {
                         ui.label(section_heading("Home"));
@@ -2032,7 +2033,7 @@ impl eframe::App for AppMonitor {
                                                                 egui::RichText::new(&info.song_name)
                                                                     .size(18.0)
                                                                     .strong()
-                                                                    .color(egui::Color32::WHITE),
+                                                                    .color(t().text),
                                                             );
                                                             ui.add_space(2.0);
                                                             ui.label(
@@ -2180,7 +2181,7 @@ impl eframe::App for AppMonitor {
                                                     ui.label(
                                                         egui::RichText::new(&track.name)
                                                             .size(14.0)
-                                                            .color(egui::Color32::WHITE),
+                                                            .color(t().text),
                                                     );
                                                     ui.label(
                                                         egui::RichText::new(format!(
@@ -2266,7 +2267,7 @@ impl eframe::App for AppMonitor {
                                                         ui.label(
                                                             egui::RichText::new(&track.name)
                                                                 .size(14.0)
-                                                                .color(egui::Color32::WHITE),
+                                                                .color(t().text),
                                                         );
                                                         ui.label(
                                                             egui::RichText::new(format!(
@@ -2384,7 +2385,7 @@ impl eframe::App for AppMonitor {
                                             egui::RichText::new(&title)
                                                 .size(20.0)
                                                 .strong()
-                                                .color(egui::Color32::WHITE),
+                                                .color(t().text),
                                         );
                                         if !artist.is_empty() {
                                             ui.add_space(3.0);
@@ -2430,33 +2431,22 @@ impl eframe::App for AppMonitor {
 
                                 card_frame().show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        if ui.button("󰚰  Send Now to VRChat").clicked() {
-                                            let msg = if self.media_info.as_ref().map(|m| m.artist.is_empty()).unwrap_or(true) {
-                                                format!("♪ {}", self.media_info.as_ref().map(|m| m.title.as_str()).unwrap_or(""))
-                                            } else {
-                                                format!(
-                                                    "♪ {} — {}",
-                                                    self.media_info.as_ref().map(|m| m.title.as_str()).unwrap_or(""),
-                                                    self.media_info.as_ref().map(|m| m.artist.as_str()).unwrap_or(""),
-                                                )
-                                            };
-                                            send_message_to_chat(&msg);
+                                        if ui.button("󰚰  Send to VRChat").clicked() {
+                                            if let Some(tr) = self.media_track() {
+                                                let msg = crate::chatbox::render(&self.chatbox.template, &tr);
+                                                self.send_chatbox(msg, true);
+                                            }
+                                        }
+                                        if ui.button("󰍩  Customize chatbox").clicked() {
+                                            self.selected_section = MenuSection::Chatbox;
                                         }
                                     });
-                                    ui.add_space(6.0);
-                                    switch(
-                                        ui,
-                                        &mut self.media_osc_enabled,
-                                        "Auto-send to chatbox on track change",
-                                    );
-                                    if self.media_osc_enabled {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new("●  Active — will announce new tracks")
-                                                .size(13.0)
-                                                .color(t().accent),
-                                        );
-                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(label_dim(if self.chatbox.live {
+                                        "Live chatbox is on: your template updates automatically."
+                                    } else {
+                                        "Sends your Chatbox template once."
+                                    }));
                                 });
                             }
                             None => {
@@ -2623,7 +2613,7 @@ impl eframe::App for AppMonitor {
                                                 egui::RichText::new(&detail.display_name)
                                                     .size(19.0)
                                                     .strong()
-                                                    .color(egui::Color32::WHITE),
+                                                    .color(t().text),
                                             );
                                             ui.add_space(3.0);
                                             ui.horizontal(|ui| {
@@ -3429,7 +3419,7 @@ impl eframe::App for AppMonitor {
                             egui::Button::new(
                                 egui::RichText::new(format!("{}  —  {}", id.name(), id.blurb()))
                                     .size(13.0)
-                                    .color(if selected { egui::Color32::WHITE } else { colors.text }),
+                                    .color(colors.text),
                             )
                             .fill(fill)
                             .rounding(egui::Rounding::same(8.0))
@@ -3608,8 +3598,78 @@ impl eframe::App for AppMonitor {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Never leave the user's SteamVR floor shifted after closing.
+        crate::playspace::reset_and_wait(Duration::from_millis(800));
+        if !self.chatbox_last_sent.is_empty() {
+            crate::osc::send_chatbox("", false);
+        }
+    }
 }
 impl AppMonitor {
+    fn spotify_track(&self) -> Option<crate::chatbox::Track> {
+        let np = self.spotify_now_playing.as_ref()?;
+        if np.song_name.is_empty() {
+            return None;
+        }
+        Some(crate::chatbox::Track {
+            title: np.song_name.clone(),
+            artist: np.artist.clone(),
+            position_s: self.spotify_progress_ms as f64 / 1000.0,
+            duration_s: self.spotify_duration_ms as f64 / 1000.0,
+            playing: self.spotify_is_playing,
+        })
+    }
+
+    fn media_track(&self) -> Option<crate::chatbox::Track> {
+        let m = self.media_info.as_ref()?;
+        if m.title.is_empty() {
+            return None;
+        }
+        Some(crate::chatbox::Track {
+            title: m.title.clone(),
+            artist: m.artist.clone(),
+            position_s: m.position_secs,
+            duration_s: m.duration_secs,
+            playing: m.is_playing,
+        })
+    }
+
+    /// Spotify (has exact progress) first, then any Windows media session.
+    fn current_track(&self) -> Option<crate::chatbox::Track> {
+        self.spotify_track().or_else(|| self.media_track())
+    }
+
+    fn send_chatbox(&mut self, msg: String, notify: bool) {
+        crate::osc::send_chatbox(&msg, notify);
+        self.chatbox_last_sent = msg;
+        self.chatbox_last_send = Instant::now();
+    }
+
+    /// Live mode: resend when the text changes (at most every `interval_s`,
+    /// VRChat drops faster input) and every 20 s as a keepalive so the bubble
+    /// doesn't time out. Clears the chatbox once when music stops.
+    fn tick_live_chatbox(&mut self) {
+        if !self.chatbox.live {
+            return;
+        }
+        let interval = self.chatbox.interval_s.max(crate::chatbox::MIN_INTERVAL_S);
+        let since = self.chatbox_last_send.elapsed();
+        if since < Duration::from_secs_f32(interval) {
+            return;
+        }
+        match self.current_track() {
+            Some(tr) => {
+                let msg = crate::chatbox::render(&self.chatbox.template, &tr);
+                if msg != self.chatbox_last_sent || since >= Duration::from_secs(20) {
+                    self.send_chatbox(msg, false);
+                }
+            }
+            None if !self.chatbox_last_sent.is_empty() => self.send_chatbox(String::new(), false),
+            None => {}
+        }
+    }
+
     pub fn send_weather_osc(&self) {
         let msg = format!(
             "Location: {} | Temp: {}°C | Status: {}",
@@ -3727,4 +3787,235 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: impl AsRef<str>) {
     ui.label(egui::RichText::new(label).size(12.0).color(t().text_dim));
     ui.label(egui::RichText::new(value.as_ref()).size(12.0).color(t().text));
     ui.end_row();
+}
+
+// ── Chatbox page ──────────────────────────────────────────────────────────────
+impl AppMonitor {
+    fn chatbox_page(&mut self, ui: &mut egui::Ui) {
+        use crate::chatbox::{self, Track, MAX_CHARS, MAX_LINES, MIN_INTERVAL_S};
+
+        ui.label(section_heading("Chatbox"));
+        ui.add_space(2.0);
+        ui.label(label_dim("Design how your music shows up in the VRChat chatbox."));
+        ui.add_space(16.0);
+
+        let live_track = self.current_track();
+        let preview_track = live_track.clone().unwrap_or_else(Track::sample);
+        let mut changed = false;
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Templates
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(overline("TEMPLATES"));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, tpl) in chatbox::PRESETS {
+                        if chip(ui, name, self.chatbox.template == *tpl).clicked() {
+                            self.chatbox.template = tpl.to_string();
+                            changed = true;
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+
+            let filled = chatbox::fill(&self.chatbox.template, &preview_track);
+            let rendered = chatbox::clamp(&filled);
+            let chars = filled.chars().count();
+            let lines = filled.lines().count();
+
+            ui.columns(2, |cols| {
+                // Editor
+                card_frame().show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(overline("MESSAGE"));
+                    ui.add_space(8.0);
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut self.chatbox.template)
+                            .font(egui::FontId::monospace(14.0))
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("♪ {song} — {artist}"),
+                    );
+                    changed |= resp.changed();
+                    ui.add_space(8.0);
+                    ui.label(overline("INSERT"));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (tok, desc) in chatbox::PLACEHOLDERS {
+                            if chip(ui, tok, false).on_hover_text(*desc).clicked() {
+                                self.chatbox.template.push_str(tok);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let over = chars > MAX_CHARS || lines > MAX_LINES;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{chars} / {MAX_CHARS} characters  ·  {lines} / {MAX_LINES} lines{}",
+                            if over { "  ·  VRChat will cut the end" } else { "" }
+                        ))
+                        .size(12.0)
+                        .color(if over { egui::Color32::from_rgb(230, 90, 90) } else { t().text_dim }),
+                    );
+                });
+
+                // Right column: preview (VRChat's dark bubble, same on every
+                // theme) stacked over the send controls, to balance the editor.
+                let right = &mut cols[1];
+                card_frame().show(right, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(overline(if live_track.is_some() {
+                        "PREVIEW  ·  NOW PLAYING"
+                    } else {
+                        "PREVIEW  ·  SAMPLE TRACK"
+                    }));
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgba_unmultiplied(16, 16, 20, 235))
+                            .rounding(egui::Rounding::same(16.0))
+                            .inner_margin(egui::Margin::symmetric(18.0, 12.0))
+                            .show(ui, |ui| {
+                                let text = if rendered.is_empty() { " " } else { rendered.as_str() };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text)
+                                            .size(15.0)
+                                            .color(egui::Color32::from_rgb(245, 245, 245)),
+                                    )
+                                    .wrap(true),
+                                );
+                            });
+                    });
+                    ui.add_space(4.0);
+                });
+                right.add_space(12.0);
+                card_frame().show(right, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(overline("SEND"));
+                    ui.add_space(8.0);
+                    changed |= switch(ui, &mut self.chatbox.live, "Live updates while music plays")
+                        .changed();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(label_dim("Every"));
+                        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.chatbox.interval_s, MIN_INTERVAL_S..=10.0)
+                                    .step_by(0.5)
+                                    .suffix(" s"),
+                            )
+                            .changed();
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let send = ui
+                            .add_enabled(live_track.is_some(), egui::Button::new("󰚰  Send once"))
+                            .on_disabled_hover_text("Nothing is playing");
+                        if send.clicked() {
+                            if let Some(tr) = &live_track {
+                                let msg = chatbox::render(&self.chatbox.template, tr);
+                                self.send_chatbox(msg, true);
+                            }
+                        }
+                        if ui.button("Clear").clicked() {
+                            self.send_chatbox(String::new(), false);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let state = if live_track.is_none() {
+                        "Nothing playing. Start Spotify or any media player.".to_string()
+                    } else if self.chatbox_last_sent.is_empty() {
+                        "Ready.".to_string()
+                    } else {
+                        format!("Last sent {} s ago.", self.chatbox_last_send.elapsed().as_secs())
+                    };
+                    ui.label(label_dim(state));
+                });
+            });
+        });
+
+        if changed {
+            self.chatbox.save();
+        }
+    }
+}
+
+// ── Playspace page ────────────────────────────────────────────────────────────
+fn playspace_page(ui: &mut egui::Ui) {
+    use crate::playspace;
+
+    ui.label(section_heading("Playspace"));
+    ui.add_space(2.0);
+    ui.label(label_dim("Move yourself, and your avatar, up or down in VR."));
+    ui.add_space(16.0);
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if !playspace::connected() {
+            ui.label(overline("STEAMVR"));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Not connected to SteamVR").size(16.0).strong().color(t().text));
+            ui.add_space(4.0);
+            ui.label(label_dim("Playspace runs through Chocola's SteamVR overlay. Start SteamVR, then connect."));
+            ui.add_space(10.0);
+            if ui.button("󰹹  Connect to SteamVR").clicked() {
+                crate::vr_overlay::set_enabled(true);
+            }
+            let st = crate::vr_overlay::status();
+            if !st.is_empty() && st != "Overlay off" {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(st).size(12.0).color(t().text_muted));
+            }
+            return;
+        }
+
+        ui.label(overline("HEIGHT OFFSET"));
+        ui.add_space(4.0);
+        let mm = playspace::applied_mm();
+        ui.label(
+            egui::RichText::new(format!("{:+.1} cm", mm as f32 / 10.0))
+                .size(40.0)
+                .strong()
+                .color(if mm == 0 { t().text } else { t().accent }),
+        );
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            for (label, delta) in [("▼ 10 cm", -100), ("▼ 1 cm", -10), ("▲ 1 cm", 10), ("▲ 10 cm", 100)] {
+                if ui.button(label).clicked() {
+                    playspace::nudge_mm(delta);
+                }
+            }
+            ui.add_space(8.0);
+            if ui.add_enabled(playspace::target_mm() != 0, egui::Button::new("Reset")).clicked() {
+                playspace::reset();
+            }
+        });
+        ui.add_space(10.0);
+
+        let mut cm = playspace::target_mm() as f32 / 10.0;
+        let slider = egui::Slider::new(
+            &mut cm,
+            playspace::MIN_MM as f32 / 10.0..=playspace::MAX_MM as f32 / 10.0,
+        )
+        .step_by(0.5)
+        .suffix(" cm");
+        if ui.add_sized([ui.available_width(), 20.0], slider).changed() {
+            playspace::set_target_mm((cm * 10.0).round() as i32);
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(playspace::status()).size(12.0).color(t().text_dim));
+        ui.label(
+            egui::RichText::new(
+                "Also in VR: SteamVR dashboard → Chocola tab. Your floor goes back to normal when the overlay is turned off or Chocola closes.",
+            )
+            .size(12.0)
+            .color(t().text_muted),
+        );
+    });
 }

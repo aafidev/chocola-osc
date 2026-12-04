@@ -32,7 +32,7 @@ const PANEL_W: u32 = 1024;
 const PANEL_H: u32 = 640;
 const RAIL_W: f32 = 200.0;
 const DASH_W: u32 = 560;
-const DASH_H: u32 = 360;
+const DASH_H: u32 = 440;
 
 static FONT_DATA: Lazy<Vec<u8>> = Lazy::new(|| {
     crate::assets::read_asset(
@@ -71,6 +71,8 @@ enum Action {
     // Dashboard control-tab actions:
     OpenOn(u8), // 0 left, 1 right, 2 world
     ToggleWatch,
+    PlayspaceNudge(i32), // millimetres
+    PlayspaceReset,
 }
 
 struct Hit {
@@ -97,6 +99,9 @@ pub struct Overview {
     pub apps: Vec<String>,
     pub spotify_playing: bool,
     pub spotify_progress: String,
+    /// Rendered chatbox template for the "Send to chatbox" button (not hashed:
+    /// it ticks every second and must not force redraws).
+    pub chatbox_text: String,
 }
 
 impl Overview {
@@ -215,6 +220,8 @@ fn run_session() {
     };
     println!("🔧 Got VR_IVROverlay_FnTable");
     let system = _ctx.system().ok();
+    // Declared after `_ctx` so it drops (restoring the floor) before shutdown.
+    let mut mover = crate::playspace::Mover::new();
 
     // --- dashboard control tab (always available in the SteamVR dashboard) ---
     let dkey = CString::new("chocola.control").unwrap();
@@ -270,9 +277,31 @@ fn run_session() {
     let mut last_main_vis = false;
     let mut dash_hover: Option<(f32, f32)> = None;
     let mut dash_hits: Vec<Hit> = Vec::new();
-    let mut last_dash_sig: Option<(bool, bool, u8, i32)> = None;
+    let mut last_dash_sig: Option<(bool, bool, u8, i32, i32)> = None;
 
     while enabled() {
+        // SteamVR shutting down: vrserver kills overlay apps that don't
+        // acknowledge Quit. Restore the floor first, then exit cleanly.
+        let quitting = system.as_ref().map_or(false, |s| {
+            let mut quit = false;
+            while let Some(ev) = s.poll_next_event() {
+                if matches!(ev.event, openvr::system::Event::Quit(_)) {
+                    quit = true;
+                }
+            }
+            quit
+        });
+        if quitting {
+            drop(mover.take());
+            if let Some(s) = &system {
+                s.acknowledge_quit_exiting();
+            }
+            set_enabled(false);
+            break;
+        }
+        if let Some(m) = mover.as_mut() {
+            m.tick();
+        }
         let data = STATE.lock().unwrap().clone();
         let mode = attach();
         let dev_idx = match mode {
@@ -338,6 +367,8 @@ fn run_session() {
                         Action::OpenOn(m) => { set_attach(m); set_panel_shown(true); }
                         Action::ClosePanel => set_panel_shown(false),
                         Action::ToggleWatch => WATCH.store(!watch(), Ordering::Relaxed),
+                        Action::PlayspaceNudge(d) => crate::playspace::nudge_mm(d),
+                        Action::PlayspaceReset => crate::playspace::reset(),
                         _ => {}
                     }
                     last_dash_sig = None;
@@ -346,7 +377,7 @@ fn run_session() {
             let dhi = dash_hover
                 .and_then(|(x, y)| dash_hits.iter().position(|h| h.contains(x, y)))
                 .map(|i| i as i32).unwrap_or(-1);
-            let dsig = (panel_shown(), watch(), attach(), dhi);
+            let dsig = (panel_shown(), watch(), attach(), dhi, crate::playspace::applied_mm());
             if last_dash_sig != Some(dsig) {
                 let (img, dh) = render_dash(dash_hover);
                 dash_hits = dh;
@@ -372,8 +403,8 @@ fn run_session() {
                             spawn_async(move || Box::pin(crate::rspotify::toggle_playback(playing)));
                         }
                         Action::SendTrackChatbox => {
-                            if !data.track.is_empty() {
-                                crate::osc::send_message_to_chat(&format!("󰓇 {}", data.track));
+                            if !data.chatbox_text.is_empty() {
+                                crate::osc::send_message_to_chat(&data.chatbox_text);
                             }
                         }
                         Action::ClosePanel => set_panel_shown(false),
@@ -613,14 +644,34 @@ fn render_dash(hover: Option<(f32, f32)>) -> (RgbaImage, Vec<Hit>) {
     draw_text(&mut img, wt.x0 + 16.0, 184.0, 18.0, if watch() { ACCENT2 } else { DIM }, ws);
     hits.push(wt);
 
+    // playspace height: [▼ 5 cm] [▲ 5 cm] [Reset]   offset label
+    let mm = crate::playspace::applied_mm();
+    draw_text(&mut img, 26.0, 236.0, 14.0, DIM,
+        &format!("Playspace height: {:+.1} cm", mm as f32 / 10.0));
+    let pw = 110.0;
+    let ps = [
+        (Action::PlayspaceNudge(-50), "▼ 5 cm"),
+        (Action::PlayspaceNudge(50), "▲ 5 cm"),
+        (Action::PlayspaceReset, "Reset"),
+    ];
+    let mut px = 24.0;
+    for (action, label) in ps {
+        let h = Hit { x0: px, y0: 258.0, x1: px + pw, y1: 306.0, action };
+        fill_hit(&mut img, &h, if hovered(&h) { HOVER } else { CARD });
+        let est = label.chars().count() as f32 * 8.5;
+        draw_text(&mut img, h.x0 + ((pw - est) / 2.0).max(8.0), 272.0, 17.0, WHITE, label);
+        hits.push(h);
+        px += pw + 12.0;
+    }
+
     // close
-    let cl = Hit { x0: 24.0, y0: 248.0, x1: DASH_W as f32 - 24.0, y1: 312.0, action: Action::ClosePanel };
+    let cl = Hit { x0: 24.0, y0: 326.0, x1: DASH_W as f32 - 24.0, y1: 390.0, action: Action::ClosePanel };
     fill_hit(&mut img, &cl, if hovered(&cl) { [200, 70, 90] } else { CARD });
-    draw_text(&mut img, cl.x0 + 16.0, 266.0, 19.0, WHITE, "✕  Close menu");
+    draw_text(&mut img, cl.x0 + 16.0, 344.0, 19.0, WHITE, "✕  Close menu");
     hits.push(cl);
 
     let st = if shown { "Status: menu open" } else { "Status: menu closed" };
-    draw_text(&mut img, 26.0, 326.0, 14.0, DIM, st);
+    draw_text(&mut img, 26.0, 406.0, 14.0, DIM, st);
 
     (img, hits)
 }
