@@ -24,13 +24,16 @@ use std::thread;
 use std::time::Duration;
 
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
-use image::{Rgba, RgbaImage};
+use eframe::egui::Color32;
+use image::RgbaImage;
 use once_cell::sync::Lazy;
 use openvr_sys as sys;
 
+use crate::theme::ThemeId;
+
 const PANEL_W: u32 = 1024;
 const PANEL_H: u32 = 640;
-const RAIL_W: f32 = 200.0;
+const RAIL_W: f32 = 220.0;
 const DASH_W: u32 = 560;
 const DASH_H: u32 = 440;
 
@@ -45,19 +48,29 @@ static FONT: Lazy<FontRef<'static>> = Lazy::new(|| {
     FontRef::try_from_slice(FONT_DATA.as_slice()).expect("Failed to load font")
 });
 
+/// Icon fallback: Inter has no Nerd Font glyphs, so missing chars use this.
+static NERD_DATA: Lazy<Vec<u8>> = Lazy::new(|| {
+    crate::assets::read_asset("fonts/FiraCodeNerdFont-Regular.ttf", crate::assets::NERD_TTF)
+});
+static NERD: Lazy<FontRef<'static>> = Lazy::new(|| {
+    FontRef::try_from_slice(NERD_DATA.as_slice()).expect("Failed to load icon font")
+});
+
+static ICON: Lazy<RgbaImage> = Lazy::new(load_icon);
+
 #[derive(Copy, Clone, PartialEq)]
 enum Section {
     Home,
+    Music,
+    Height,
     Apps,
-    Spotify,
-    VRChat,
 }
 
-const NAV: [(Section, &str); 4] = [
-    (Section::Home, "Home"),
-    (Section::Apps, "Apps"),
-    (Section::Spotify, "Spotify"),
-    (Section::VRChat, "VRChat"),
+const NAV: [(Section, &str, &str); 4] = [
+    (Section::Home, "\u{F02DC}", "Home"),
+    (Section::Music, "\u{F075A}", "Music"),
+    (Section::Height, "\u{F0E79}", "Height"),
+    (Section::Apps, "\u{F003B}", "Apps"),
 ];
 
 #[derive(Clone)]
@@ -75,30 +88,53 @@ enum Action {
     PlayspaceReset,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct R {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+impl R {
+    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        R { x, y, w, h }
+    }
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    fn cx(&self) -> f32 {
+        self.x + self.w / 2.0
+    }
+    fn cy(&self) -> f32 {
+        self.y + self.h / 2.0
+    }
+}
+
 struct Hit {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+    r: R,
     action: Action,
 }
 impl Hit {
     fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+        self.r.contains(x, y)
     }
 }
 
 /// Snapshot of data drawn on the menu. Written by the GUI thread each frame.
 #[derive(Default, Clone)]
 pub struct Overview {
-    pub time: String,
-    pub weather: String,
-    pub track: String,
-    pub vrchat: String,
+    /// Desktop theme, so the VR panels match the app.
+    pub theme: ThemeId,
+    pub clock: String,
+    pub date: String,
+    pub weather_temp: String,
+    pub weather_place: String,
+    pub weather_desc: String,
+    pub track: Option<crate::chatbox::Track>,
+    pub world: String,
     pub user: String,
+    pub friends_online: usize,
     pub apps: Vec<String>,
-    pub spotify_playing: bool,
-    pub spotify_progress: String,
     /// Rendered chatbox template for the "Send to chatbox" button (not hashed:
     /// it ticks every second and must not force redraws).
     pub chatbox_text: String,
@@ -107,14 +143,23 @@ pub struct Overview {
 impl Overview {
     fn hash_u64(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        self.time.hash(&mut h);
-        self.weather.hash(&mut h);
-        self.track.hash(&mut h);
-        self.vrchat.hash(&mut h);
+        self.theme.hash(&mut h);
+        self.clock.hash(&mut h);
+        self.date.hash(&mut h);
+        self.weather_temp.hash(&mut h);
+        self.weather_place.hash(&mut h);
+        self.weather_desc.hash(&mut h);
+        if let Some(t) = &self.track {
+            t.title.hash(&mut h);
+            t.artist.hash(&mut h);
+            t.playing.hash(&mut h);
+            (t.position_s as u64).hash(&mut h);
+            (t.duration_s as u64).hash(&mut h);
+        }
+        self.world.hash(&mut h);
         self.user.hash(&mut h);
+        self.friends_online.hash(&mut h);
         self.apps.hash(&mut h);
-        self.spotify_playing.hash(&mut h);
-        self.spotify_progress.hash(&mut h);
         h.finish()
     }
 }
@@ -272,12 +317,12 @@ fn run_session() {
     let mut section = Section::Home;
     let mut hover: Option<(f32, f32)> = None;
     let mut hits: Vec<Hit> = Vec::new();
-    let mut last_sig: Option<(u8, i32, u64)> = None;
+    let mut last_sig: Option<(u8, i32, u64, i32, bool)> = None;
     let mut last_anchor: Option<(u8, u32)> = None;
     let mut last_main_vis = false;
     let mut dash_hover: Option<(f32, f32)> = None;
     let mut dash_hits: Vec<Hit> = Vec::new();
-    let mut last_dash_sig: Option<(bool, bool, u8, i32, i32)> = None;
+    let mut last_dash_sig: Option<(bool, bool, u8, i32, i32, ThemeId)> = None;
 
     while enabled() {
         // SteamVR shutting down: vrserver kills overlay apps that don't
@@ -377,9 +422,9 @@ fn run_session() {
             let dhi = dash_hover
                 .and_then(|(x, y)| dash_hits.iter().position(|h| h.contains(x, y)))
                 .map(|i| i as i32).unwrap_or(-1);
-            let dsig = (panel_shown(), watch(), attach(), dhi, crate::playspace::applied_mm());
+            let dsig = (panel_shown(), watch(), attach(), dhi, crate::playspace::applied_mm(), data.theme);
             if last_dash_sig != Some(dsig) {
-                let (img, dh) = render_dash(dash_hover);
+                let (img, dh) = render_dash(dash_hover, data.theme);
                 dash_hits = dh;
                 let (w, h) = (img.width(), img.height());
                 let mut raw = img.into_raw();
@@ -399,7 +444,7 @@ fn run_session() {
                         Action::SpotifyPrev => spawn_async(|| Box::pin(crate::rspotify::prev_track())),
                         Action::SpotifyNext => spawn_async(|| Box::pin(crate::rspotify::next_track())),
                         Action::SpotifyToggle => {
-                            let playing = data.spotify_playing;
+                            let playing = data.track.as_ref().map_or(false, |t| t.playing);
                             spawn_async(move || Box::pin(crate::rspotify::toggle_playback(playing)));
                         }
                         Action::SendTrackChatbox => {
@@ -408,6 +453,8 @@ fn run_session() {
                             }
                         }
                         Action::ClosePanel => set_panel_shown(false),
+                        Action::PlayspaceNudge(d) => crate::playspace::nudge_mm(d),
+                        Action::PlayspaceReset => crate::playspace::reset(),
                         _ => {}
                     }
                     last_sig = None;
@@ -429,7 +476,13 @@ fn run_session() {
             let hovered_idx = hover
                 .and_then(|(x, y)| hits.iter().position(|h| h.contains(x, y)))
                 .map(|i| i as i32).unwrap_or(-1);
-            let sig = (section as u8, hovered_idx, data.hash_u64());
+            let sig = (
+                section as u8,
+                hovered_idx,
+                data.hash_u64(),
+                crate::playspace::applied_mm(),
+                crate::playspace::connected(),
+            );
             if last_sig != Some(sig) {
                 let (img, new_hits) = render(section, hover, &data);
                 hits = new_hits;
@@ -572,302 +625,602 @@ fn hand_matrix(right: bool) -> sys::HmdMatrix34_t {
 
 // ── icon ──────────────────────────────────────────────────────────────────
 
-/// Load `chocola_icon.png` (working dir or next to the exe), resize to 256x256.
-/// Falls back to a drawn "C". Used as the dashboard tab thumbnail.
+/// `chocola_icon.png` (working dir, next to the exe, else the embedded copy)
+/// at 256x256. Used as the dashboard thumbnail and the panel logo.
 fn load_icon() -> RgbaImage {
-    let candidates = vec![
-        std::path::PathBuf::from("chocola_icon.png"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("chocola_icon.png")))
-            .unwrap_or_else(|| std::path::PathBuf::from("chocola_icon.png")),
+    let files = [
+        Some(std::path::PathBuf::from("chocola_icon.png")),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("chocola_icon.png"))),
     ];
+    let decoded = files
+        .iter()
+        .flatten()
+        .find_map(|p| image::open(p).ok())
+        .or_else(|| image::load_from_memory(crate::assets::ICON_PNG).ok());
+    match decoded {
+        Some(img) => image::imageops::resize(&img.to_rgba8(), 256, 256, image::imageops::FilterType::Lanczos3),
+        None => {
+            println!("❌ Chocola icon unavailable");
+            RgbaImage::from_pixel(256, 256, image::Rgba([232, 140, 160, 255]))
+        }
+    }
+}
 
-    for p in candidates {
-        println!("🔍 Trying icon path: {}", p.display());
-        match image::open(&p) {
-            Ok(img) => {
-                println!("✅ Icon loaded from: {}", p.display());
-                return image::imageops::resize(
-                    &img.to_rgba8(),
-                    256,
-                    256,
-                    image::imageops::FilterType::Lanczos3,
-                );
-            }
-            Err(e) => {
-                println!("❌ Failed to load icon from {}: {}", p.display(), e);
+// ── palette ────────────────────────────────────────────────────────────────
+
+type Rgb = [u8; 3];
+
+fn rgb(c: Color32) -> Rgb {
+    [c.r(), c.g(), c.b()]
+}
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8;
+    [m(0), m(1), m(2)]
+}
+fn luma(c: Rgb) -> f32 {
+    0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
+}
+
+/// The desktop theme mapped onto the VR panels.
+struct Pal {
+    bg: Rgb,
+    rail: Rgb,
+    card: Rgb,
+    hover: Rgb,
+    accent: Rgb,
+    accent_hover: Rgb,
+    on_accent: Rgb,
+    text: Rgb,
+    dim: Rgb,
+    muted: Rgb,
+    track: Rgb,
+    danger: Rgb,
+}
+
+impl Pal {
+    fn of(id: ThemeId) -> Self {
+        let t = id.colors();
+        let (card, text, accent) = (rgb(t.card), rgb(t.text), rgb(t.accent));
+        Pal {
+            bg: rgb(t.bg),
+            rail: rgb(t.chrome),
+            card,
+            hover: mix(card, text, 0.12),
+            accent,
+            accent_hover: mix(accent, [255, 255, 255], 0.15),
+            on_accent: if luma(accent) > 150.0 { [24, 20, 24] } else { [255, 255, 255] },
+            text,
+            dim: rgb(t.text_dim),
+            muted: rgb(t.text_muted),
+            track: mix(card, text, 0.18),
+            danger: [214, 72, 96],
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Kind {
+    Plain,
+    Accent,
+    Danger,
+}
+
+// ── canvas: anti-aliased shapes + text on RGBA ─────────────────────────────
+
+struct Canvas {
+    img: RgbaImage,
+    hits: Vec<Hit>,
+    hover: Option<(f32, f32)>,
+    p: Pal,
+}
+
+fn font_for(c: char) -> &'static FontRef<'static> {
+    if FONT.glyph_id(c).0 != 0 { &FONT } else { &NERD }
+}
+
+fn text_width(size: f32, s: &str) -> f32 {
+    s.chars().map(|c| font_for(c).as_scaled(PxScale::from(size)).h_advance(font_for(c).glyph_id(c))).sum()
+}
+
+/// `s` shortened with "…" so it fits in `max_w` pixels.
+fn fit(size: f32, s: &str, max_w: f32) -> String {
+    if text_width(size, s) <= max_w {
+        return s.to_string();
+    }
+    let mut out: String = s.to_string();
+    while !out.is_empty() && text_width(size, &format!("{out}…")) > max_w {
+        out.pop();
+    }
+    format!("{}…", out.trim_end())
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32, hover: Option<(f32, f32)>, theme: ThemeId) -> Self {
+        Canvas { img: RgbaImage::new(w, h), hits: Vec::new(), hover, p: Pal::of(theme) }
+    }
+
+    fn finish(self) -> (RgbaImage, Vec<Hit>) {
+        (self.img, self.hits)
+    }
+
+    /// Source-over blend of `c` at coverage `a` (output is straight alpha).
+    fn blend(&mut self, x: i32, y: i32, c: Rgb, a: f32) {
+        if a <= 0.0 || x < 0 || y < 0 || x >= self.img.width() as i32 || y >= self.img.height() as i32 {
+            return;
+        }
+        let px = self.img.get_pixel_mut(x as u32, y as u32);
+        let da = px[3] as f32 / 255.0;
+        let oa = a + da * (1.0 - a);
+        for i in 0..3 {
+            px[i] = ((c[i] as f32 * a + px[i] as f32 * da * (1.0 - a)) / oa).round() as u8;
+        }
+        px[3] = (oa * 255.0).round() as u8;
+    }
+
+    /// Anti-aliased rounded rectangle via signed distance.
+    fn rect(&mut self, r: R, radius: f32, c: Rgb) {
+        let rad = radius.min(r.w.min(r.h) / 2.0);
+        let (hx, hy) = (r.w / 2.0 - rad, r.h / 2.0 - rad);
+        for y in r.y.floor() as i32..(r.y + r.h).ceil() as i32 {
+            for x in r.x.floor() as i32..(r.x + r.w).ceil() as i32 {
+                let qx = (x as f32 + 0.5 - r.cx()).abs() - hx;
+                let qy = (y as f32 + 0.5 - r.cy()).abs() - hy;
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                self.blend(x, y, c, (0.5 - d).clamp(0.0, 1.0));
             }
         }
     }
 
-    // Fallback: Draw a default icon
-    println!("❌ No icon found. Using fallback.");
-    let mut img = RgbaImage::from_pixel(256, 256, Rgba([60, 110, 220, 255]));
-    draw_text(&mut img, 60.0, 110.0, 40.0, WHITE, "C");
-    img
+    fn circle(&mut self, cx: f32, cy: f32, rad: f32, c: Rgb) {
+        self.rect(R::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), rad, c);
+    }
+
+    /// The Chocola icon clipped to a circle.
+    fn logo(&mut self, x: f32, y: f32, size: u32) {
+        let small = image::imageops::resize(&*ICON, size, size, image::imageops::FilterType::Triangle);
+        let rad = size as f32 / 2.0;
+        for (ix, iy, px) in small.enumerate_pixels() {
+            let d = (ix as f32 + 0.5 - rad).hypot(iy as f32 + 0.5 - rad) - rad;
+            let a = (0.5 - d).clamp(0.0, 1.0) * px[3] as f32 / 255.0;
+            self.blend(x as i32 + ix as i32, y as i32 + iy as i32, [px[0], px[1], px[2]], a);
+        }
+    }
+
+    /// Text with its baseline at `base`; returns the advance width.
+    fn text_base(&mut self, x: f32, base: f32, size: f32, c: Rgb, s: &str) -> f32 {
+        let scale = PxScale::from(size);
+        let mut caret = x;
+        for ch in s.chars() {
+            let font = font_for(ch);
+            let mut glyph = font.glyph_id(ch).with_scale(scale);
+            glyph.position = point(caret, base);
+            caret += font.as_scaled(scale).h_advance(glyph.id);
+            if let Some(outline) = font.outline_glyph(glyph) {
+                let b = outline.px_bounds();
+                let mut cov_px = Vec::new();
+                outline.draw(|gx, gy, cov| cov_px.push((b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32, cov)));
+                for (px, py, cov) in cov_px {
+                    self.blend(px, py, c, cov.min(1.0));
+                }
+            }
+        }
+        caret - x
+    }
+
+    /// Text whose capitals are vertically centred on `cy`.
+    fn text(&mut self, x: f32, cy: f32, size: f32, c: Rgb, s: &str) -> f32 {
+        self.text_base(x, cy + size * 0.30, size, c, s)
+    }
+
+    fn text_center(&mut self, cx: f32, cy: f32, size: f32, c: Rgb, s: &str) {
+        let w = text_width(size, s);
+        self.text(cx - w / 2.0, cy, size, c, s);
+    }
+
+    fn text_right(&mut self, right: f32, cy: f32, size: f32, c: Rgb, s: &str) {
+        let w = text_width(size, s);
+        self.text(right - w, cy, size, c, s);
+    }
+
+    /// Text shortened with "…" to fit `max_w`.
+    fn text_fit(&mut self, x: f32, cy: f32, size: f32, c: Rgb, s: &str, max_w: f32) {
+        let s = fit(size, s, max_w);
+        self.text(x, cy, size, c, &s);
+    }
+
+    fn overline(&mut self, x: f32, cy: f32, c: Rgb, s: &str) {
+        self.text(x, cy, 15.0, c, s);
+    }
+
+    fn progress(&mut self, r: R, frac: f32) {
+        let t = self.p.track;
+        let a = self.p.accent;
+        self.rect(r, r.h / 2.0, t);
+        let w = (r.w * frac.clamp(0.0, 1.0)).max(r.h);
+        self.rect(R::new(r.x, r.y, w, r.h), r.h / 2.0, a);
+    }
+
+    /// Registers a click target; true when the laser is over it.
+    fn hit(&mut self, r: R, action: Action) -> bool {
+        let hovered = self.hover.map_or(false, |(x, y)| r.contains(x, y));
+        self.hits.push(Hit { r, action });
+        hovered
+    }
+
+    fn button_bg(&mut self, r: R, radius: f32, action: Action, kind: Kind) -> Rgb {
+        let hovered = self.hit(r, action);
+        let p = &self.p;
+        let (bg, fg) = match (kind, hovered) {
+            (Kind::Accent, false) => (p.accent, p.on_accent),
+            (Kind::Accent, true) => (p.accent_hover, p.on_accent),
+            (Kind::Danger, true) => (p.danger, [255, 255, 255]),
+            (_, true) => (p.hover, p.text),
+            (_, false) => (p.card, p.text),
+        };
+        self.rect(r, radius, bg);
+        fg
+    }
+
+    fn button(&mut self, r: R, action: Action, kind: Kind, size: f32, label: &str) {
+        let fg = self.button_bg(r, 18.0, action, kind);
+        self.text_center(r.cx(), r.cy(), size, fg, label);
+    }
+
+    fn icon_button(&mut self, cx: f32, cy: f32, rad: f32, action: Action, kind: Kind, icon: &str) {
+        let r = R::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
+        let fg = self.button_bg(r, rad, action, kind);
+        self.text_center(cx, cy, rad * 0.9, fg, icon);
+    }
+
+    /// Pill switch (track + knob), drawn at `x`, centred on `cy`.
+    fn switch(&mut self, x: f32, cy: f32, on: bool) {
+        let (w, h) = (60.0, 32.0);
+        let track = if on { self.p.accent } else { self.p.track };
+        self.rect(R::new(x, cy - h / 2.0, w, h), h / 2.0, track);
+        let kx = if on { x + w - h / 2.0 } else { x + h / 2.0 };
+        let knob = if on { self.p.on_accent } else { self.p.dim };
+        self.circle(kx, cy, h / 2.0 - 4.0, knob);
+    }
+}
+
+fn fmt_s(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn fmt_cm(mm: i32) -> String {
+    if mm == 0 { "0 cm".into() } else { format!("{:+.1} cm", mm as f32 / 10.0).replace('-', "−") }
 }
 
 // ── dashboard control tab ────────────────────────────────────────────────────
 
-/// The control panel shown in the SteamVR dashboard: open the menu on a hand or
-/// in the world, toggle watch mode, or close it — without touching the PC.
-fn render_dash(hover: Option<(f32, f32)>) -> (RgbaImage, Vec<Hit>) {
-    let mut img = RgbaImage::from_pixel(DASH_W, DASH_H, Rgba([BG[0], BG[1], BG[2], 255]));
-    let mut hits: Vec<Hit> = Vec::new();
-    let hovered = |h: &Hit| hover.map_or(false, |(x, y)| h.contains(x, y));
+/// The Chocola tab in the SteamVR dashboard: where the in-game panel opens,
+/// watch mode, playspace height, and hiding the panel.
+fn render_dash(hover: Option<(f32, f32)>, theme: ThemeId) -> (RgbaImage, Vec<Hit>) {
+    let mut cv = Canvas::new(DASH_W, DASH_H, hover, theme);
+    let (w, h) = (DASH_W as f32, DASH_H as f32);
+    let (x, iw) = (24.0, w - 48.0);
+    let bg = cv.p.bg;
+    cv.rect(R::new(0.0, 0.0, w, h), 24.0, bg);
 
-    draw_text(&mut img, 24.0, 18.0, 30.0, ACCENT2, "Chocola");
-    draw_text(&mut img, 26.0, 54.0, 14.0, DIM, "Open menu on:");
-
-    let mode = attach();
     let shown = panel_shown();
-    // open-on buttons
-    let bw = (DASH_W as f32 - 48.0 - 24.0) / 3.0;
-    let opts = [(0u8, "Left hand"), (1, "Right hand"), (2, "World")];
-    let mut bx = 24.0;
-    for (m, label) in opts {
-        let h = Hit { x0: bx, y0: 80.0, x1: bx + bw, y1: 144.0, action: Action::OpenOn(m) };
-        let active = shown && mode == m;
-        let bg = if active { ACCENT } else if hovered(&h) { ACCENT } else { CARD };
-        fill_hit(&mut img, &h, bg);
-        let est = label.chars().count() as f32 * 8.5;
-        draw_text(&mut img, h.x0 + ((bw - est) / 2.0).max(8.0), 102.0, 18.0, WHITE, label);
-        hits.push(h);
-        bx += bw + 12.0;
+    let (text, dim, muted, accent) = (cv.p.text, cv.p.dim, cv.p.muted, cv.p.accent);
+    cv.logo(x, 18.0, 40);
+    cv.text(x + 54.0, 38.0, 26.0, text, "Chocola");
+    let (dot, state) = if shown { (accent, "Panel open") } else { (muted, "Panel hidden") };
+    let sw = text_width(16.0, state);
+    cv.circle(w - x - sw - 14.0, 38.0, 5.0, dot);
+    cv.text_right(w - x, 38.0, 16.0, dim, state);
+
+    // Where the panel opens. Clicking shows it there.
+    cv.overline(x, 88.0, muted, "SHOW PANEL ON");
+    let mode = attach();
+    let bw = (iw - 24.0) / 3.0;
+    let opts = [(0u8, "\u{F0A79}  Left hand"), (1, "Right hand  \u{F0A79}"), (2, "\u{F01E7}  World")];
+    for (i, (m, label)) in opts.into_iter().enumerate() {
+        let kind = if shown && mode == m { Kind::Accent } else { Kind::Plain };
+        cv.button(R::new(x + i as f32 * (bw + 12.0), 106.0, bw, 60.0), Action::OpenOn(m), kind, 19.0, label);
     }
 
-    // watch toggle
-    let wt = Hit { x0: 24.0, y0: 168.0, x1: DASH_W as f32 - 24.0, y1: 224.0, action: Action::ToggleWatch };
-    fill_hit(&mut img, &wt, if hovered(&wt) { HOVER } else { CARD });
-    let ws = if watch() { "Watch mode: ON  (appears when you look)" } else { "Watch mode: OFF (always visible)" };
-    draw_text(&mut img, wt.x0 + 16.0, 184.0, 18.0, if watch() { ACCENT2 } else { DIM }, ws);
-    hits.push(wt);
+    // Watch mode row (whole row toggles).
+    let row = R::new(x, 182.0, iw, 66.0);
+    let fg = cv.button_bg(row, 18.0, Action::ToggleWatch, Kind::Plain);
+    cv.text(x + 20.0, row.y + 23.0, 20.0, fg, "Watch mode");
+    cv.text(x + 20.0, row.y + 47.0, 15.0, dim, "Hand panel appears when you look at your wrist");
+    cv.switch(row.x + row.w - 80.0, row.cy(), watch());
 
-    // playspace height: [▼ 5 cm] [▲ 5 cm] [Reset]   offset label
+    // Playspace height.
+    let row = R::new(x, 264.0, iw, 76.0);
+    let card = cv.p.card;
+    cv.rect(row, 18.0, card);
+    cv.overline(x + 20.0, row.y + 24.0, muted, "HEIGHT");
     let mm = crate::playspace::applied_mm();
-    draw_text(&mut img, 26.0, 236.0, 14.0, DIM,
-        &format!("Playspace height: {:+.1} cm", mm as f32 / 10.0));
-    let pw = 110.0;
-    let ps = [
-        (Action::PlayspaceNudge(-50), "▼ 5 cm"),
-        (Action::PlayspaceNudge(50), "▲ 5 cm"),
-        (Action::PlayspaceReset, "Reset"),
+    cv.text(x + 20.0, row.y + 52.0, 24.0, text, &fmt_cm(mm));
+    let btns = [
+        (Action::PlayspaceNudge(-50), "−5"),
+        (Action::PlayspaceNudge(50), "+5"),
+        (Action::PlayspaceReset, "\u{F0450}"),
     ];
-    let mut px = 24.0;
-    for (action, label) in ps {
-        let h = Hit { x0: px, y0: 258.0, x1: px + pw, y1: 306.0, action };
-        fill_hit(&mut img, &h, if hovered(&h) { HOVER } else { CARD });
-        let est = label.chars().count() as f32 * 8.5;
-        draw_text(&mut img, h.x0 + ((pw - est) / 2.0).max(8.0), 272.0, 17.0, WHITE, label);
-        hits.push(h);
-        px += pw + 12.0;
+    let mut bx = row.x + row.w - 10.0 - 3.0 * 76.0 - 2.0 * 8.0;
+    for (action, label) in btns {
+        cv.button(R::new(bx, row.y + 10.0, 76.0, 56.0), action, Kind::Plain, 22.0, label);
+        bx += 84.0;
     }
 
-    // close
-    let cl = Hit { x0: 24.0, y0: 326.0, x1: DASH_W as f32 - 24.0, y1: 390.0, action: Action::ClosePanel };
-    fill_hit(&mut img, &cl, if hovered(&cl) { [200, 70, 90] } else { CARD });
-    draw_text(&mut img, cl.x0 + 16.0, 344.0, 19.0, WHITE, "✕  Close menu");
-    hits.push(cl);
-
-    let st = if shown { "Status: menu open" } else { "Status: menu closed" };
-    draw_text(&mut img, 26.0, 406.0, 14.0, DIM, st);
-
-    (img, hits)
+    // Hide the panel (only when there is something to hide).
+    let r = R::new(x, 356.0, iw, 60.0);
+    if shown {
+        cv.button(r, Action::ClosePanel, Kind::Danger, 19.0, "\u{F0156}  Hide panel");
+    } else {
+        cv.rect(r, 18.0, card);
+        cv.text_center(r.cx(), r.cy(), 17.0, muted, "Pick a hand or World to open the panel");
+    }
+    cv.finish()
 }
 
-// ── rendering ───────────────────────────────────────────────────────────────
+// ── in-game panel ────────────────────────────────────────────────────────────
 
-const BG: [u8; 3] = [18, 18, 32];
-const RAIL_BG: [u8; 3] = [14, 14, 26];
-const CARD: [u8; 3] = [28, 28, 50];
-const ACCENT: [u8; 3] = [60, 110, 220];
-const ACCENT2: [u8; 3] = [150, 120, 240];
-const HOVER: [u8; 3] = [44, 44, 78];
-const WHITE: [u8; 3] = [225, 228, 255];
-const DIM: [u8; 3] = [140, 148, 195];
+const TOP: f32 = 124.0; // content starts below the page header
+const BOTTOM: f32 = PANEL_H as f32 - 28.0;
 
 fn render(section: Section, hover: Option<(f32, f32)>, o: &Overview) -> (RgbaImage, Vec<Hit>) {
-    let mut img = RgbaImage::from_pixel(PANEL_W, PANEL_H, Rgba([BG[0], BG[1], BG[2], 255]));
-    let mut hits: Vec<Hit> = Vec::new();
-    let hovered = |h: &Hit| hover.map_or(false, |(x, y)| h.contains(x, y));
+    let mut cv = Canvas::new(PANEL_W, PANEL_H, hover, o.theme);
+    let (w, h) = (PANEL_W as f32, PANEL_H as f32);
+    let (bg, rail, text, dim) = (cv.p.bg, cv.p.rail, cv.p.text, cv.p.dim);
+    cv.rect(R::new(0.0, 0.0, w, h), 32.0, bg);
 
-    // --- nav rail ---
-    fill(&mut img, 0.0, 0.0, RAIL_W, PANEL_H as f32, RAIL_BG);
-    draw_text(&mut img, 22.0, 22.0, 34.0, ACCENT2, "Chocola");
-    draw_text(&mut img, 24.0, 60.0, 14.0, DIM, "OSC TOOLKIT");
-
-    let mut y = 110.0;
-    for (sec, label) in NAV {
-        let h = Hit { x0: 14.0, y0: y, x1: RAIL_W - 10.0, y1: y + 56.0, action: Action::Switch(sec) };
-        let active = sec == section;
-        let bg = if active { ACCENT } else if hovered(&h) { HOVER } else { RAIL_BG };
-        if active || hovered(&h) {
-            fill_hit(&mut img, &h, bg);
-        }
-        if active {
-            // accent bar on the left
-            fill(&mut img, 14.0, y, 19.0, y + 56.0, ACCENT2);
-        }
-        draw_text(&mut img, h.x0 + 22.0, y + 17.0, 21.0, if active { WHITE } else { DIM }, label);
-        hits.push(h);
-        y += 64.0;
+    // --- rail: logo, nav, close ---
+    cv.rect(R::new(14.0, 14.0, RAIL_W - 14.0, h - 28.0), 24.0, rail);
+    cv.logo(30.0, 32.0, 52);
+    cv.text(94.0, 50.0, 25.0, text, "Chocola");
+    cv.text(95.0, 76.0, 16.0, dim, &o.clock);
+    let (nx, nw) = (26.0, RAIL_W - 38.0);
+    let mut y = 120.0;
+    for (sec, icon, label) in NAV {
+        let r = R::new(nx, y, nw, 64.0);
+        let hovered = cv.hit(r, Action::Switch(sec));
+        let fg = if sec == section {
+            let a = cv.p.accent;
+            cv.rect(r, 16.0, a);
+            cv.p.on_accent
+        } else {
+            if hovered {
+                let hv = cv.p.hover;
+                cv.rect(r, 16.0, hv);
+            }
+            if hovered { text } else { dim }
+        };
+        cv.text(r.x + 20.0, r.cy(), 26.0, fg, icon);
+        cv.text(r.x + 60.0, r.cy(), 22.0, fg, label);
+        y += 72.0;
     }
+    cv.button(R::new(nx, h - 26.0 - 64.0, nw, 64.0), Action::ClosePanel, Kind::Danger, 21.0, "\u{F0156}  Close");
 
-    // --- content area ---
-    let cx = RAIL_W + 30.0;
-    let cw = PANEL_W as f32 - cx - 30.0;
-
-    // header
-    let title = match section {
-        Section::Home => "Overview",
-        Section::Apps => "Running Apps",
-        Section::Spotify => "Spotify",
-        Section::VRChat => "VRChat",
+    // --- page ---
+    let x0 = RAIL_W + 24.0;
+    let cw = w - x0 - 28.0;
+    let (title, sub) = match section {
+        Section::Home => ("Home", if o.date.is_empty() { "" } else { o.date.as_str() }),
+        Section::Music => ("Music", "Controls Spotify"),
+        Section::Height => ("Height", "Move yourself and your avatar up or down"),
+        Section::Apps => ("Apps", "Running on your PC"),
     };
-    draw_text(&mut img, cx, 36.0, 30.0, WHITE, title);
-    fill(&mut img, cx, 78.0, cx + 54.0, 82.0, ACCENT); // accent underline
-
-    // Close button (hides the panel; reopen from the dashboard tab)
-    let close = Hit { x0: PANEL_W as f32 - 60.0, y0: 22.0, x1: PANEL_W as f32 - 24.0, y1: 58.0, action: Action::ClosePanel };
-    fill_hit(&mut img, &close, if hovered(&close) { [200, 70, 90] } else { CARD });
-    draw_text(&mut img, close.x0 + 9.0, close.y0 + 4.0, 24.0, WHITE, "✕");
-    hits.push(close);
+    cv.text(x0, 50.0, 34.0, text, title);
+    cv.text(x0, 90.0, 18.0, dim, sub);
 
     match section {
-        Section::Home => {
-            let rows = [
-                ("Time", o.time.as_str()),
-                ("Weather", o.weather.as_str()),
-                ("Now Playing", o.track.as_str()),
-                ("VRChat", o.vrchat.as_str()),
-                ("User", o.user.as_str()),
-            ];
-            let mut yy = 104.0;
-            for (label, value) in rows {
-                card(&mut img, cx, yy, cw, 64.0);
-                draw_text(&mut img, cx + 16.0, yy + 10.0, 14.0, DIM, label);
-                let v = if value.is_empty() { "—" } else { value };
-                draw_text(&mut img, cx + 16.0, yy + 30.0, 21.0, WHITE, v);
-                yy += 74.0;
-            }
-        }
-        Section::Apps => {
-            if o.apps.is_empty() {
-                card(&mut img, cx, 104.0, cw, 50.0);
-                draw_text(&mut img, cx + 16.0, 118.0, 18.0, DIM, "No apps reported");
-            } else {
-                let mut yy = 104.0;
-                for app in o.apps.iter().take(11) {
-                    card(&mut img, cx, yy, cw, 40.0);
-                    draw_text(&mut img, cx + 16.0, yy + 9.0, 18.0, WHITE, app);
-                    yy += 46.0;
-                }
-            }
-        }
-        Section::Spotify => {
-            // now-playing card
-            card(&mut img, cx, 104.0, cw, 130.0);
-            let state = if o.spotify_playing { "▶  Playing" } else { "⏸  Paused" };
-            draw_text(&mut img, cx + 18.0, 118.0, 18.0, ACCENT2, state);
-            let t = if o.track.is_empty() { "Nothing playing" } else { o.track.as_str() };
-            draw_text(&mut img, cx + 18.0, 150.0, 23.0, WHITE, t);
-            if !o.spotify_progress.is_empty() {
-                draw_text(&mut img, cx + 18.0, 192.0, 17.0, DIM, &o.spotify_progress);
-            }
+        Section::Home => home(&mut cv, o, x0, cw),
+        Section::Music => music(&mut cv, o, x0, cw),
+        Section::Height => height(&mut cv, x0, cw),
+        Section::Apps => apps(&mut cv, o, x0, cw),
+    }
+    cv.finish()
+}
 
-            // transport buttons
-            let by = 264.0;
-            let bw = (cw - 24.0) / 3.0;
-            let labels = [("Prev", Action::SpotifyPrev),
-                          (if o.spotify_playing { "Pause" } else { "Play" }, Action::SpotifyToggle),
-                          ("Next", Action::SpotifyNext)];
-            let mut bx = cx;
-            for (label, action) in labels {
-                let h = Hit { x0: bx, y0: by, x1: bx + bw, y1: by + 58.0, action };
-                button(&mut img, &h, label, hovered(&h));
-                hits.push(h);
-                bx += bw + 12.0;
-            }
+fn home(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
+    let (card, text, dim, muted, accent) = (cv.p.card, cv.p.text, cv.p.dim, cv.p.muted, cv.p.accent);
+    let half = (cw - 16.0) / 2.0;
 
-            // send-to-chatbox button
-            let sh = Hit { x0: cx, y0: by + 74.0, x1: cx + cw, y1: by + 128.0, action: Action::SendTrackChatbox };
-            button(&mut img, &sh, "Send track to VRChat chatbox", hovered(&sh));
-            hits.push(sh);
+    // Clock + weather.
+    let r = R::new(x0, TOP, half, 150.0);
+    cv.rect(r, 20.0, card);
+    cv.overline(r.x + 24.0, r.y + 30.0, muted, "TIME");
+    cv.text(r.x + 22.0, r.y + 92.0, 60.0, text, if o.clock.is_empty() { "—" } else { &o.clock });
+
+    let r = R::new(x0 + half + 16.0, TOP, half, 150.0);
+    cv.rect(r, 20.0, card);
+    cv.overline(r.x + 24.0, r.y + 30.0, muted, "WEATHER");
+    let temp = if o.weather_temp.is_empty() { "—" } else { &o.weather_temp };
+    let tw = cv.text(r.x + 22.0, r.y + 92.0, 60.0, text, temp);
+    let tx = r.x + 22.0 + tw + 18.0;
+    let room = r.x + r.w - 20.0 - tx;
+    cv.text_fit(tx, r.y + 78.0, 20.0, text, &o.weather_place, room);
+    cv.text_fit(tx, r.y + 106.0, 17.0, dim, &o.weather_desc, room);
+
+    // Now playing (opens Music).
+    let r = R::new(x0, TOP + 166.0, cw, 136.0);
+    let hovered = cv.hit(r, Action::Switch(Section::Music));
+    let bg = if hovered { cv.p.hover } else { card };
+    cv.rect(r, 20.0, bg);
+    match &o.track {
+        Some(t) => {
+            let (c, label) = if t.playing { (accent, "NOW PLAYING") } else { (muted, "PAUSED") };
+            cv.overline(r.x + 24.0, r.y + 30.0, c, label);
+            cv.text_fit(r.x + 24.0, r.y + 62.0, 25.0, text, &t.title, r.w - 48.0);
+            cv.text_fit(r.x + 24.0, r.y + 92.0, 18.0, dim, &t.artist, r.w - 48.0);
+            let frac = if t.duration_s > 0.0 { (t.position_s / t.duration_s) as f32 } else { 0.0 };
+            cv.progress(R::new(r.x + 24.0, r.y + 114.0, r.w - 48.0, 6.0), frac);
         }
-        Section::VRChat => {
-            card(&mut img, cx, 104.0, cw, 70.0);
-            draw_text(&mut img, cx + 16.0, 114.0, 14.0, DIM, "World");
-            let w = if o.vrchat.is_empty() { "Not in world" } else { o.vrchat.as_str() };
-            draw_text(&mut img, cx + 16.0, 136.0, 21.0, WHITE, w);
-
-            card(&mut img, cx, 188.0, cw, 70.0);
-            draw_text(&mut img, cx + 16.0, 198.0, 14.0, DIM, "User");
-            let u = if o.user.is_empty() { "Not logged in" } else { o.user.as_str() };
-            draw_text(&mut img, cx + 16.0, 220.0, 21.0, WHITE, u);
+        None => {
+            cv.overline(r.x + 24.0, r.y + 30.0, muted, "MUSIC");
+            cv.text(r.x + 24.0, r.y + 72.0, 22.0, dim, "Nothing playing");
         }
     }
 
-    (img, hits)
-}
-
-fn card(img: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32) {
-    fill(img, x, y, x + w, y + h, CARD);
-}
-
-fn button(img: &mut RgbaImage, h: &Hit, label: &str, hovered: bool) {
-    fill_hit(img, h, if hovered { ACCENT } else { CARD });
-    let cw = h.x1 - h.x0;
-    // rough centering
-    let est = label.chars().count() as f32 * 9.5;
-    let tx = h.x0 + ((cw - est) / 2.0).max(10.0);
-    draw_text(img, tx, h.y0 + (h.y1 - h.y0) / 2.0 - 11.0, 19.0, WHITE, label);
-}
-
-fn fill_hit(img: &mut RgbaImage, h: &Hit, color: [u8; 3]) {
-    fill(img, h.x0, h.y0, h.x1, h.y1, color);
-}
-
-fn fill(img: &mut RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 3]) {
-    let x0 = x0.max(0.0) as u32;
-    let y0 = y0.max(0.0) as u32;
-    let x1 = (x1 as u32).min(PANEL_W);
-    let y1 = (y1 as u32).min(PANEL_H);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            img.put_pixel(x, y, Rgba([color[0], color[1], color[2], 255]));
-        }
+    // VRChat.
+    let r = R::new(x0, TOP + 318.0, cw, BOTTOM - TOP - 318.0);
+    cv.rect(r, 20.0, card);
+    cv.overline(r.x + 24.0, r.y + 30.0, muted, "VRCHAT");
+    let user = if o.user.is_empty() { "Not signed in" } else { &o.user };
+    let world = if o.world.is_empty() { "Not in a world" } else { &o.world };
+    cv.text_fit(r.x + 24.0, r.y + 66.0, 25.0, text, user, r.w - 220.0);
+    cv.text_fit(r.x + 24.0, r.y + 100.0, 18.0, dim, world, r.w - 220.0);
+    if !o.user.is_empty() {
+        cv.text_right(r.x + r.w - 24.0, r.y + 66.0, 40.0, text, &o.friends_online.to_string());
+        cv.text_right(r.x + r.w - 24.0, r.y + 102.0, 16.0, muted, "friends online");
     }
 }
 
-/// Left-to-right text rasterizer; alpha-blends glyphs onto `img`. `y` is the top.
-fn draw_text(img: &mut RgbaImage, x: f32, y: f32, size: f32, color: [u8; 3], text: &str) {
-    let scale = PxScale::from(size);
-    let scaled = FONT.as_scaled(scale);
-    let (w, h) = (img.width() as i32, img.height() as i32);
-    let mut caret = x;
-    let baseline = y + size * 0.8;
-
-    for c in text.chars() {
-        let mut glyph = FONT.glyph_id(c).with_scale(scale);
-        glyph.position = point(caret, baseline);
-        let advance = scaled.h_advance(glyph.id);
-
-        if let Some(outline) = FONT.outline_glyph(glyph) {
-            let bounds = outline.px_bounds();
-            outline.draw(|gx, gy, cov| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if px < 0 || py < 0 || px >= w || py >= h {
-                    return;
-                }
-                let p = img.get_pixel_mut(px as u32, py as u32);
-                for i in 0..3 {
-                    p[i] = (color[i] as f32 * cov + p[i] as f32 * (1.0 - cov)) as u8;
-                }
-                p[3] = 255;
-            });
+fn music(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
+    let (card, text, dim, muted, accent) = (cv.p.card, cv.p.text, cv.p.dim, cv.p.muted, cv.p.accent);
+    let r = R::new(x0, TOP, cw, 230.0);
+    cv.rect(r, 20.0, card);
+    let playing = o.track.as_ref().map_or(false, |t| t.playing);
+    match &o.track {
+        Some(t) => {
+            let (c, label) = if t.playing { (accent, "NOW PLAYING") } else { (muted, "PAUSED") };
+            cv.overline(r.x + 28.0, r.y + 34.0, c, label);
+            cv.text_fit(r.x + 28.0, r.y + 80.0, 34.0, text, &t.title, r.w - 56.0);
+            cv.text_fit(r.x + 28.0, r.y + 122.0, 21.0, dim, &t.artist, r.w - 56.0);
+            let frac = if t.duration_s > 0.0 { (t.position_s / t.duration_s) as f32 } else { 0.0 };
+            cv.progress(R::new(r.x + 28.0, r.y + 166.0, r.w - 56.0, 8.0), frac);
+            cv.text(r.x + 28.0, r.y + 200.0, 16.0, muted, &fmt_s(t.position_s));
+            cv.text_right(r.x + r.w - 28.0, r.y + 200.0, 16.0, muted, &fmt_s(t.duration_s));
         }
-        caret += advance;
+        None => {
+            cv.overline(r.x + 28.0, r.y + 34.0, muted, "MUSIC");
+            cv.text(r.x + 28.0, r.y + 80.0, 30.0, dim, "Nothing playing");
+            cv.text(r.x + 28.0, r.y + 120.0, 18.0, muted, "Start Spotify and it shows up here.");
+        }
+    }
+
+    // Transport.
+    let (cx, cy) = (x0 + cw / 2.0, TOP + 230.0 + 24.0 + 56.0);
+    cv.icon_button(cx - 140.0, cy, 44.0, Action::SpotifyPrev, Kind::Plain, "\u{F04AE}");
+    cv.icon_button(cx, cy, 56.0, Action::SpotifyToggle, Kind::Accent, if playing { "\u{F03E4}" } else { "\u{F040A}" });
+    cv.icon_button(cx + 140.0, cy, 44.0, Action::SpotifyNext, Kind::Plain, "\u{F04AD}");
+
+    // Chatbox.
+    let r = R::new(x0, BOTTOM - 102.0, cw, 64.0);
+    cv.button(r, Action::SendTrackChatbox, Kind::Plain, 20.0, "\u{F0B79}  Send to VRChat chatbox");
+    let preview = o.chatbox_text.lines().next().unwrap_or("");
+    if !preview.is_empty() {
+        cv.text_fit(x0 + 8.0, BOTTOM - 16.0, 16.0, muted, preview, cw - 16.0);
+    }
+}
+
+fn height(cv: &mut Canvas, x0: f32, cw: f32) {
+    let (card, text, dim, muted) = (cv.p.card, cv.p.text, cv.p.dim, cv.p.muted);
+    let connected = crate::playspace::connected();
+    let mm = crate::playspace::applied_mm();
+
+    let r = R::new(x0, TOP, cw, 176.0);
+    cv.rect(r, 20.0, card);
+    if connected {
+        cv.text_center(r.cx(), r.y + 78.0, 72.0, text, &fmt_cm(mm));
+        let sub = match mm {
+            0 => "At your real floor",
+            m if m > 0 => "Above your real floor",
+            _ => "Below your real floor",
+        };
+        cv.text_center(r.cx(), r.y + 140.0, 19.0, dim, sub);
+    } else {
+        cv.text_center(r.cx(), r.y + 76.0, 28.0, dim, "Playspace unavailable");
+        let st = crate::playspace::status();
+        cv.text_center(r.cx(), r.y + 120.0, 17.0, muted, &fit(17.0, &st, r.w - 48.0));
+        return;
+    }
+
+    let steps = [(-100, "−10 cm"), (-10, "−1 cm"), (10, "+1 cm"), (100, "+10 cm")];
+    let bw = (cw - 3.0 * 14.0) / 4.0;
+    for (i, (d, label)) in steps.into_iter().enumerate() {
+        let r = R::new(x0 + i as f32 * (bw + 14.0), TOP + 196.0, bw, 92.0);
+        cv.button(r, Action::PlayspaceNudge(d), Kind::Plain, 26.0, label);
+    }
+    let kind = if mm == 0 { Kind::Plain } else { Kind::Accent };
+    cv.button(R::new(x0, TOP + 304.0, cw, 68.0), Action::PlayspaceReset, kind, 21.0, "\u{F0450}  Back to real floor");
+    cv.text(x0 + 4.0, TOP + 404.0, 16.0, muted, "Your floor is restored when Chocola or SteamVR closes.");
+}
+
+fn apps(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
+    let (card, text, dim) = (cv.p.card, cv.p.text, cv.p.dim);
+    if o.apps.is_empty() {
+        let r = R::new(x0, TOP, cw, 72.0);
+        cv.rect(r, 18.0, card);
+        cv.text(r.x + 24.0, r.cy(), 20.0, dim, "No apps reported");
+        return;
+    }
+    let (row_h, gap) = (54.0, 10.0);
+    let per_col = ((BOTTOM - TOP + gap) / (row_h + gap)) as usize;
+    let cap = per_col * 2;
+    let colw = (cw - 14.0) / 2.0;
+    let more = o.apps.len().saturating_sub(cap);
+    let shown = if more > 0 { cap - 1 } else { o.apps.len() };
+    let mut items: Vec<(String, Rgb)> = o.apps.iter().take(shown).map(|a| (a.clone(), text)).collect();
+    if more > 0 {
+        items.push((format!("+{} more", o.apps.len() - shown), dim));
+    }
+    for (i, (name, c)) in items.iter().enumerate() {
+        let (col, row) = (i / per_col, i % per_col);
+        let r = R::new(x0 + col as f32 * (colw + 14.0), TOP + row as f32 * (row_h + gap), colw, row_h);
+        cv.rect(r, 16.0, card);
+        cv.text_fit(r.x + 20.0, r.cy(), 19.0, *c, name, r.w - 40.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chatbox::Track;
+
+    fn sample() -> Overview {
+        Overview {
+            theme: ThemeId::Ink,
+            clock: "21:05".into(),
+            date: "Friday 4 December".into(),
+            weather_temp: "29°".into(),
+            weather_place: "Annandale".into(),
+            weather_desc: "Overcast clouds".into(),
+            track: Some(Track {
+                title: "A very long song title that will definitely not fit on one line".into(),
+                artist: "Some Artist".into(),
+                position_s: 83.0,
+                duration_s: 214.0,
+                playing: true,
+            }),
+            world: "The Black Cat · Group Public".into(),
+            user: "Aayuri".into(),
+            friends_online: 12,
+            apps: (1..=20).map(|i| format!("App number {i}.exe")).collect(),
+            chatbox_text: "♪ Song — Artist".into(),
+        }
+    }
+
+    /// Every click target lies inside the panel and none overlap, so a laser
+    /// click always resolves to exactly one action. Also writes previews.
+    #[test]
+    fn panels_have_disjoint_in_bounds_targets() {
+        let o = sample();
+        let dir = std::env::temp_dir();
+        let mut pages: Vec<(String, (RgbaImage, Vec<Hit>), (f32, f32))> = NAV
+            .iter()
+            .map(|(s, _, l)| (format!("vr_{l}"), render(*s, Some((120.0, 200.0)), &o), (PANEL_W as f32, PANEL_H as f32)))
+            .collect();
+        pages.push(("vr_dash".into(), render_dash(Some((300.0, 200.0)), o.theme), (DASH_W as f32, DASH_H as f32)));
+        for theme in [ThemeId::Paper, ThemeId::Chocola] {
+            let mut o2 = sample();
+            o2.theme = theme;
+            pages.push((format!("vr_home_{theme:?}"), render(Section::Home, None, &o2), (PANEL_W as f32, PANEL_H as f32)));
+        }
+        for (name, (img, hits), (w, h)) in &pages {
+            img.save(dir.join(format!("{name}.png"))).unwrap();
+            for (i, a) in hits.iter().enumerate() {
+                assert!(a.r.x >= 0.0 && a.r.y >= 0.0 && a.r.x + a.r.w <= *w && a.r.y + a.r.h <= *h, "{name}: {:?} out of bounds", a.r);
+                for b in &hits[i + 1..] {
+                    let overlap = a.r.x < b.r.x + b.r.w && b.r.x < a.r.x + a.r.w && a.r.y < b.r.y + b.r.h && b.r.y < a.r.y + a.r.h;
+                    assert!(!overlap, "{name}: {:?} overlaps {:?}", a.r, b.r);
+                }
+            }
+        }
     }
 }

@@ -3,8 +3,9 @@ use eframe::egui::Color32;
 const THEME_FILE: &str = ".theme";
 
 /// Named palettes the user can switch between in Appearance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeId {
+    #[default]
     Chocola,
     Midnight,
     Sakura,

@@ -837,41 +837,24 @@ impl eframe::App for AppMonitor {
 
         // --- Push overview snapshot to the SteamVR overlay ---
         {
-            let track = if let Some(np) = &self.spotify_now_playing {
-                format!("{} — {}", np.song_name, np.artist)
-            } else if let Some(m) = &self.media_info {
-                format!("{} — {}", m.title, m.artist)
-            } else {
-                String::new()
-            };
-            let weather = match self.weather_temp {
-                Some(t) => format!("{}  {:.0}°C", self.weather_location, t),
-                None => self.weather_status.clone(),
-            };
-            let vrchat = if self.vrchat_world.is_empty() {
-                String::new()
-            } else {
-                format!("{} [{}]", self.vrchat_world, self.vrchat_instance_type)
-            };
-            let user = if self.vrchat_vrc_logged_in {
-                self.vrchat_vrc_display_name.clone()
-            } else {
-                String::new()
-            };
-            let spotify_progress = if self.spotify_duration_ms > 0 {
-                format!("{} / {}", fmt_ms(self.spotify_progress_ms), fmt_ms(self.spotify_duration_ms))
-            } else {
-                String::new()
+            let now = Local::now();
+            let world = match self.vrchat_world.as_str() {
+                "" | "Not in world" => String::new(),
+                w if self.vrchat_instance_type.is_empty() => w.to_string(),
+                w => format!("{w} · {}", self.vrchat_instance_type),
             };
             crate::vr_overlay::set_overview(crate::vr_overlay::Overview {
-                time: Local::now().format("%a %H:%M:%S").to_string(),
-                weather,
-                track,
-                vrchat,
-                user,
+                theme: self.theme_id,
+                clock: now.format("%H:%M").to_string(),
+                date: now.format("%A %-d %B").to_string(),
+                weather_temp: self.weather_temp.map(|t| format!("{t:.0}°")).unwrap_or_default(),
+                weather_place: self.weather_location.clone(),
+                weather_desc: self.weather_status.clone(),
+                track: self.current_track(),
+                world,
+                user: if self.vrchat_vrc_logged_in { self.vrchat_vrc_display_name.clone() } else { String::new() },
+                friends_online: self.vrchat_vrc_friends.len(),
                 apps: self.app_list.clone(),
-                spotify_playing: self.spotify_is_playing,
-                spotify_progress,
                 chatbox_text: self
                     .current_track()
                     .map(|tr| crate::chatbox::render(&self.chatbox.template, &tr))
