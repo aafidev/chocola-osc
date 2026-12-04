@@ -13,7 +13,7 @@ export RUSTFLAGS="-C target-feature=+crt-static"
 echo "==> cargo build --release (Chocola.exe)"
 cargo build --release
 
-echo "==> Authenticode sign exe (self-signed, this machine)"
+echo "==> Authenticode sign exe (CA cert if present, else self-signed)"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "./sign-release.ps1" \
   -Path "./target/release/Chocola.exe"
 

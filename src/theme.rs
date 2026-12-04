@@ -10,15 +10,23 @@ pub enum ThemeId {
     Sakura,
     Matcha,
     Claude,
+    Ink,
+    Aurora,
+    Graphite,
+    Paper,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 5] = [
+    pub const ALL: [ThemeId; 9] = [
         ThemeId::Chocola,
         ThemeId::Midnight,
         ThemeId::Sakura,
         ThemeId::Matcha,
         ThemeId::Claude,
+        ThemeId::Ink,
+        ThemeId::Aurora,
+        ThemeId::Graphite,
+        ThemeId::Paper,
     ];
 
     pub fn name(self) -> &'static str {
@@ -28,6 +36,10 @@ impl ThemeId {
             ThemeId::Sakura => "Sakura",
             ThemeId::Matcha => "Matcha",
             ThemeId::Claude => "Claude",
+            ThemeId::Ink => "Ink",
+            ThemeId::Aurora => "Aurora",
+            ThemeId::Graphite => "Graphite",
+            ThemeId::Paper => "Paper",
         }
     }
 
@@ -38,6 +50,10 @@ impl ThemeId {
             ThemeId::Sakura => "Plum night + cherry blossom",
             ThemeId::Matcha => "Forest dark + sage",
             ThemeId::Claude => "Warm charcoal + terracotta",
+            ThemeId::Ink => "Near-black + steel blue",
+            ThemeId::Aurora => "Deep teal + cyan",
+            ThemeId::Graphite => "Neutral gray — easiest to scan",
+            ThemeId::Paper => "Daylight paper",
         }
     }
 
@@ -48,6 +64,10 @@ impl ThemeId {
             ThemeId::Sakura => "sakura",
             ThemeId::Matcha => "matcha",
             ThemeId::Claude => "claude",
+            ThemeId::Ink => "ink",
+            ThemeId::Aurora => "aurora",
+            ThemeId::Graphite => "graphite",
+            ThemeId::Paper => "paper",
         }
     }
 
@@ -57,6 +77,10 @@ impl ThemeId {
             "sakura" => ThemeId::Sakura,
             "matcha" => ThemeId::Matcha,
             "claude" => ThemeId::Claude,
+            "ink" => ThemeId::Ink,
+            "aurora" => ThemeId::Aurora,
+            "graphite" => ThemeId::Graphite,
+            "paper" => ThemeId::Paper,
             _ => ThemeId::Chocola,
         }
     }
@@ -143,6 +167,58 @@ impl ThemeId {
                 text_muted: rgb(112, 106, 96),
                 border: rgb(68, 62, 54),
             },
+            ThemeId::Ink => Theme {
+                bg: rgb(12, 14, 18),
+                chrome: rgb(8, 10, 14),
+                content: rgb(16, 18, 24),
+                card: rgb(26, 30, 38),
+                accent: rgb(126, 168, 220),
+                accent_light: rgb(168, 198, 236),
+                accent_dim: rgb(36, 58, 88),
+                text: rgb(232, 236, 242),
+                text_dim: rgb(156, 166, 182),
+                text_muted: rgb(98, 108, 124),
+                border: rgb(42, 48, 60),
+            },
+            ThemeId::Aurora => Theme {
+                bg: rgb(8, 18, 20),
+                chrome: rgb(6, 14, 16),
+                content: rgb(12, 24, 26),
+                card: rgb(18, 36, 38),
+                accent: rgb(64, 210, 196),
+                accent_light: rgb(140, 232, 220),
+                accent_dim: rgb(18, 72, 68),
+                text: rgb(226, 244, 240),
+                text_dim: rgb(140, 176, 170),
+                text_muted: rgb(86, 118, 114),
+                border: rgb(32, 64, 62),
+            },
+            ThemeId::Graphite => Theme {
+                bg: rgb(22, 22, 24),
+                chrome: rgb(16, 16, 18),
+                content: rgb(28, 28, 30),
+                card: rgb(38, 38, 42),
+                accent: rgb(210, 210, 216),
+                accent_light: rgb(236, 236, 240),
+                accent_dim: rgb(58, 58, 64),
+                text: rgb(236, 236, 238),
+                text_dim: rgb(168, 168, 174),
+                text_muted: rgb(112, 112, 118),
+                border: rgb(58, 58, 64),
+            },
+            ThemeId::Paper => Theme {
+                bg: rgb(244, 241, 236),
+                chrome: rgb(255, 252, 248),
+                content: rgb(250, 247, 242),
+                card: rgb(255, 255, 255),
+                accent: rgb(168, 64, 84),
+                accent_light: rgb(132, 40, 60),
+                accent_dim: rgb(255, 226, 230),
+                text: rgb(32, 28, 26),
+                text_dim: rgb(82, 74, 68),
+                text_muted: rgb(128, 118, 110),
+                border: rgb(220, 212, 204),
+            },
         }
     }
 }
@@ -170,34 +246,116 @@ impl Theme {
     pub fn card_frame(&self) -> eframe::egui::Frame {
         eframe::egui::Frame::none()
             .fill(self.card)
-            .rounding(eframe::egui::Rounding::same(12.0))
+            .rounding(eframe::egui::Rounding::same(14.0))
             .inner_margin(eframe::egui::Margin::same(16.0))
             .stroke(eframe::egui::Stroke::new(1.0, self.border))
+            .shadow(eframe::epaint::Shadow {
+                offset: eframe::egui::vec2(0.0, 2.0),
+                blur: 12.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(if self.is_light() { 18 } else { 48 }),
+            })
+    }
+
+    pub fn is_light(&self) -> bool {
+        let c = self.bg;
+        (c.r() as u32 * 299 + c.g() as u32 * 587 + c.b() as u32 * 114) / 1000 > 140
+    }
+
+    /// Match the native Windows 11 title bar to the palette (caption, text,
+    /// border, dark mode). Older Windows ignores the colour attributes.
+    #[cfg(windows)]
+    pub fn apply_titlebar(&self, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+            DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        let Ok(handle) = frame.window_handle() else { return };
+        let RawWindowHandle::Win32(w) = handle.as_raw() else { return };
+        let hwnd = HWND(w.hwnd.get());
+        let colorref = |c: Color32| c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16;
+        let dark: i32 = if self.is_light() { 0 } else { 1 };
+        let caption = colorref(self.chrome);
+        let text = colorref(self.text);
+        let border = colorref(self.border);
+        let size = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, size);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as _, size);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text as *const _ as _, size);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, size);
+        }
     }
 
     pub fn apply_visuals(&self, ctx: &eframe::egui::Context) {
-        let mut visuals = eframe::egui::Visuals::dark();
+        use eframe::egui::{Rounding, Stroke, Visuals};
+        let mut visuals = if self.is_light() { Visuals::light() } else { Visuals::dark() };
         visuals.window_fill = self.bg;
         visuals.panel_fill = self.bg;
         visuals.extreme_bg_color = self.chrome;
         visuals.faint_bg_color = self.card;
-        visuals.window_rounding = eframe::egui::Rounding::same(12.0);
-        visuals.window_stroke = eframe::egui::Stroke::new(1.0, self.border);
-        visuals.menu_rounding = eframe::egui::Rounding::same(10.0);
-        visuals.widgets.noninteractive.bg_fill = self.content;
-        visuals.widgets.noninteractive.fg_stroke = eframe::egui::Stroke::new(1.0, self.text);
-        visuals.widgets.noninteractive.bg_stroke = eframe::egui::Stroke::new(1.0, self.border);
-        visuals.widgets.inactive.bg_fill = self.card;
-        visuals.widgets.inactive.weak_bg_fill = self.card;
-        visuals.widgets.inactive.fg_stroke = eframe::egui::Stroke::new(1.0, self.text_dim);
-        visuals.widgets.hovered.bg_fill = self.accent_dim;
-        visuals.widgets.hovered.weak_bg_fill = self.accent_dim;
-        visuals.widgets.hovered.fg_stroke = eframe::egui::Stroke::new(1.0, self.text);
-        visuals.widgets.active.bg_fill = self.accent;
-        visuals.widgets.active.weak_bg_fill = self.accent;
-        visuals.widgets.active.fg_stroke = eframe::egui::Stroke::new(1.0, self.chrome);
+        visuals.window_rounding = Rounding::same(14.0);
+        visuals.window_stroke = Stroke::new(1.0, self.border);
+        visuals.window_shadow = eframe::epaint::Shadow {
+            offset: eframe::egui::vec2(0.0, 12.0),
+            blur: 32.0,
+            spread: 0.0,
+            color: eframe::egui::Color32::from_black_alpha(if self.is_light() { 40 } else { 110 }),
+        };
+        visuals.popup_shadow = visuals.window_shadow;
+        visuals.menu_rounding = Rounding::same(10.0);
+        visuals.hyperlink_color = self.accent_light;
         visuals.selection.bg_fill = self.accent_dim;
-        visuals.selection.stroke = eframe::egui::Stroke::new(1.0, self.accent_light);
+        visuals.selection.stroke = Stroke::new(1.0, self.accent);
+        visuals.slider_trailing_fill = true;
+        visuals.interact_cursor = Some(eframe::egui::CursorIcon::PointingHand);
+
+        let round = Rounding::same(8.0);
+        let widget = |fill, weak, fg, stroke_w: f32, stroke_c, expansion: f32| {
+            eframe::egui::style::WidgetVisuals {
+                bg_fill: fill,
+                weak_bg_fill: weak,
+                bg_stroke: Stroke::new(stroke_w, stroke_c),
+                rounding: round,
+                fg_stroke: Stroke::new(1.0, fg),
+                expansion,
+            }
+        };
+        visuals.widgets.noninteractive = widget(
+            self.content,
+            self.content,
+            self.text,
+            1.0,
+            self.border,
+            0.0,
+        );
+        visuals.widgets.inactive = widget(
+            self.card,
+            self.card,
+            self.text_dim,
+            1.0,
+            self.border,
+            0.0,
+        );
+        visuals.widgets.hovered = widget(
+            self.accent_dim,
+            self.accent_dim,
+            self.text,
+            1.0,
+            self.accent,
+            0.5,
+        );
+        visuals.widgets.active = widget(
+            self.accent,
+            self.accent,
+            self.chrome,
+            0.0,
+            self.accent,
+            0.0,
+        );
+        visuals.widgets.open = visuals.widgets.hovered;
         visuals.override_text_color = Some(self.text);
         ctx.set_visuals(visuals);
     }

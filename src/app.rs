@@ -219,6 +219,8 @@ fn fmt_ms(ms: u64) -> String {
 thread_local! {
     static CURRENT_THEME: std::cell::Cell<Theme> =
         std::cell::Cell::new(ThemeId::Chocola.colors());
+    /// Theme last pushed to the native title bar; re-applied only on change.
+    static TITLEBAR_THEME: std::cell::Cell<Option<ThemeId>> = std::cell::Cell::new(None);
 }
 
 fn t() -> Theme {
@@ -229,8 +231,8 @@ fn card_frame() -> egui::Frame {
     t().card_frame()
 }
 
-fn section_heading(text: &str, color: egui::Color32) -> egui::RichText {
-    egui::RichText::new(text).size(22.0).strong().color(color)
+fn section_heading(text: &str) -> egui::RichText {
+    egui::RichText::new(text).size(26.0).strong().color(t().text)
 }
 
 /// Per-widget animation state for the toggle switch (egui 0.27 has no
@@ -238,6 +240,15 @@ fn section_heading(text: &str, color: egui::Color32) -> egui::RichText {
 thread_local! {
     static SWITCH_ANIM: std::cell::RefCell<std::collections::HashMap<egui::Id, f32>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static VRC_STATUS_FILTER: std::cell::Cell<&'static str> = std::cell::Cell::new("");
+}
+
+fn vrc_status_filter() -> &'static str {
+    VRC_STATUS_FILTER.with(|c| c.get())
+}
+
+fn set_vrc_status_filter(v: &'static str) {
+    VRC_STATUS_FILTER.with(|c| c.set(v));
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -316,6 +327,97 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
         egui::pos2(track_rect.right() + gap, rect.center().y - galley.size().y / 2.0),
         galley,
         th.text,
+    ));
+    resp
+}
+
+/// Frame-rate independent ease toward `target`, keyed by widget id.
+fn ease(ui: &egui::Ui, id: egui::Id, target: f32) -> f32 {
+    let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.05);
+    SWITCH_ANIM.with(|m| {
+        let mut m = m.borrow_mut();
+        let cur = m.get(&id).copied().unwrap_or(target);
+        let step = 1.0 - (-14.0 * dt).exp();
+        let mut nt = cur + (target - cur) * step;
+        if (nt - target).abs() < 0.004 {
+            nt = target;
+        }
+        m.insert(id, nt);
+        nt
+    })
+}
+
+/// Sidebar row: eased fill + accent bar. Returns click response.
+fn nav_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let th = t();
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hot = resp.hovered() || selected;
+    let hover = ease(ui, resp.id.with("hover"), if hot { 1.0 } else { 0.0 });
+    let sel = ease(ui, resp.id.with("sel"), if selected { 1.0 } else { 0.0 });
+    if hover < 0.99 && hover > 0.01 || (sel - if selected { 1.0 } else { 0.0 }).abs() > 0.01 {
+        ui.ctx().request_repaint();
+    }
+
+    let painter = ui.painter_at(rect);
+    let alpha = ((hover * 36.0) + (sel * 56.0)).min(220.0) as u8;
+    painter.rect_filled(
+        rect,
+        8.0,
+        egui::Color32::from_rgba_unmultiplied(th.accent.r(), th.accent.g(), th.accent.b(), alpha),
+    );
+    let bar_h = lerp(0.0, rect.height() - 14.0, sel);
+    if bar_h > 1.0 {
+        let bar = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 3.0, rect.center().y),
+            egui::vec2(3.0, bar_h),
+        );
+        painter.rect_filled(bar, 2.0, th.accent);
+    }
+    let color = mix(th.text_dim, th.text, hover.max(sel));
+    let galley = ui.ctx().fonts(|f| {
+        f.layout_job(egui::text::LayoutJob::single_section(
+            label.to_owned(),
+            egui::text::TextFormat {
+                font_id: egui::FontId::proportional(14.0),
+                color,
+                ..Default::default()
+            },
+        ))
+    });
+    painter.add(egui::epaint::Shape::galley(
+        egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    ));
+    resp
+}
+
+fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let th = t();
+    let galley = ui.ctx().fonts(|f| {
+        f.layout_job(egui::text::LayoutJob::single_section(
+            label.to_owned(),
+            egui::text::TextFormat {
+                font_id: egui::FontId::proportional(12.0),
+                color: if on { th.chrome } else { th.text_dim },
+                ..Default::default()
+            },
+        ))
+    });
+    let size = egui::vec2(galley.size().x + 16.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if on { th.accent } else { th.card };
+    ui.painter_at(rect).rect_filled(rect, 13.0, fill);
+    if !on {
+        ui.painter_at(rect).rect_stroke(rect, 13.0, egui::Stroke::new(1.0, th.border));
+    }
+    ui.painter_at(rect).add(egui::epaint::Shape::galley(
+        egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        if on { th.chrome } else { th.text_dim },
     ));
     resp
 }
@@ -607,7 +709,7 @@ impl Default for AppMonitor {
 
 
 impl eframe::App for AppMonitor {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Load fonts once
         if !self.fonts_loaded {
             let mut fonts = egui::FontDefinitions::default();
@@ -663,6 +765,10 @@ impl eframe::App for AppMonitor {
         }
 
         CURRENT_THEME.with(|c| c.set(self.theme_id.colors()));
+        if TITLEBAR_THEME.with(|c| c.replace(Some(self.theme_id))) != Some(self.theme_id) {
+            #[cfg(windows)]
+            self.theme_id.colors().apply_titlebar(frame);
+        }
         let theme = t();
         theme.apply_visuals(ctx);
         crate::style::apply(ctx);
@@ -1063,12 +1169,12 @@ impl eframe::App for AppMonitor {
 
         // ── Top panel ─────────────────────────────────────────────────────────
         egui::TopBottomPanel::top("top_panel")
-            .min_height(52.0)
+            .min_height(56.0)
             .frame(
                 egui::Frame::none()
                     .fill(theme.chrome)
                     .inner_margin(egui::Margin::symmetric(18.0, 10.0))
-
+                    .stroke(egui::Stroke::new(1.0, theme.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1076,7 +1182,7 @@ impl eframe::App for AppMonitor {
                         ui.add(
                             egui::Image::new(tex)
                                 .max_size(egui::vec2(36.0, 36.0))
-                                .rounding(egui::Rounding::same(8.0)),
+                                .rounding(egui::Rounding::same(12.0)),
                         );
                         ui.add_space(8.0);
                     }
@@ -1084,9 +1190,9 @@ impl eframe::App for AppMonitor {
                         ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new("Chocola")
-                                .size(20.0)
+                                .size(18.0)
                                 .strong()
-                                .color(theme.accent),
+                                .color(theme.text),
                         );
                         ui.label(
                             egui::RichText::new("VRChat OSC Toolkit")
@@ -1106,21 +1212,17 @@ impl eframe::App for AppMonitor {
                     } else if self.vrchat_user_state == "online" {
                         ("󰋎  On website".to_string(), egui::Color32::from_rgb(255, 180, 60))
                     } else {
-                        ("󰋎  Offline".to_string(), egui::Color32::from_rgb(120, 120, 150))
+                        ("󰋎  Offline".to_string(), t().text_muted)
                     };
-                    ui.add_space(4.0);
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgba_unmultiplied(pill_color.r(), pill_color.g(), pill_color.b(), 28))
-                        .rounding(egui::Rounding::same(12.0))
-                        .inner_margin(egui::Margin::symmetric(10.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&pill_text)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(pill_color),
-                            );
-                        });
+                    ui.add_space(8.0);
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 6.0, pill_color.gamma_multiply(0.25));
+                    ui.painter().circle_filled(dot.center(), 3.5, pill_color);
+                    ui.label(
+                        egui::RichText::new(&pill_text)
+                            .size(12.5)
+                            .color(t().text_dim),
+                    );
 
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -1130,11 +1232,12 @@ impl eframe::App for AppMonitor {
                             let s = self.uptime_seconds % 60;
                             ui.label(
                                 egui::RichText::new(format!("{:02}:{:02}:{:02}", h, m, s))
-                                    .size(14.0)
-                                    .color(theme.accent),
+                                    .size(12.5)
+                                    .monospace()
+                                    .color(theme.text_dim),
                             );
                             ui.label(
-                                egui::RichText::new("󰔟 Uptime  ")
+                                egui::RichText::new("󰔟")
                                     .size(13.0)
                                     .color(theme.text_muted),
                             );
@@ -1146,12 +1249,12 @@ impl eframe::App for AppMonitor {
         // ── Left nav panel ────────────────────────────────────────────────────
         egui::SidePanel::left("side_panel")
             .resizable(false)
-            .exact_width(180.0)
+            .exact_width(196.0)
             .frame(
                 egui::Frame::none()
                     .fill(theme.chrome)
-                    .inner_margin(egui::Margin::symmetric(8.0, 12.0))
-                    .stroke(egui::Stroke::new(1.0, theme.border)),
+                    .inner_margin(egui::Margin::symmetric(10.0, 14.0))
+                    .stroke(egui::Stroke::NONE),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -1180,24 +1283,10 @@ impl eframe::App for AppMonitor {
                     egui::Layout::top_down_justified(egui::Align::LEFT),
                     |ui| {
                         for (section, label) in nav_items {
-                            let selected = self.selected_section == *section;
-                            let (fill, text_color) = if selected {
-                                (theme.accent_dim, egui::Color32::WHITE)
-                            } else {
-                                (egui::Color32::TRANSPARENT, theme.text_dim)
-                            };
-
-                            let btn = egui::Button::new(
-                                egui::RichText::new(*label).size(14.0).color(text_color),
-                            )
-                            .fill(fill)
-                            .rounding(egui::Rounding::same(6.0))
-                            .min_size(egui::vec2(0.0, 34.0));
-
-                            if ui.add(btn).clicked() {
+                            if nav_row(ui, label, self.selected_section == *section).clicked() {
                                 self.selected_section = *section;
                             }
-                            ui.add_space(1.0);
+                            ui.add_space(2.0);
                         }
                     },
                 );
@@ -1216,58 +1305,15 @@ impl eframe::App for AppMonitor {
                 ui.with_layout(
                     egui::Layout::top_down_justified(egui::Align::LEFT),
                     |ui| {
-                        // Discord settings button
-                        let dfill = if self.show_discord_settings {
-                            theme.accent_dim
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        if ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("󰙯  Discord RPC")
-                                    .size(14.0)
-                                    .color(theme.text_dim),
-                            )
-                            .fill(dfill)
-                            .rounding(egui::Rounding::same(6.0))
-                            .min_size(egui::vec2(0.0, 34.0)),
-                        ).clicked() {
+                        if nav_row(ui, "󰙯  Discord RPC", self.show_discord_settings).clicked() {
                             self.show_discord_settings = !self.show_discord_settings;
                         }
-
-                        let wfill = if self.show_weather_settings {
-                            theme.accent_dim
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        if ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("󰖐  Weather API")
-                                    .size(14.0)
-                                    .color(theme.text_dim),
-                            )
-                            .fill(wfill)
-                            .rounding(egui::Rounding::same(6.0))
-                            .min_size(egui::vec2(0.0, 34.0)),
-                        ).clicked() {
+                        ui.add_space(2.0);
+                        if nav_row(ui, "󰖐  Weather API", self.show_weather_settings).clicked() {
                             self.show_weather_settings = !self.show_weather_settings;
                         }
-
-                        let afill = if self.show_appearance {
-                            theme.accent_dim
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        if ui.add(
-                            egui::Button::new(
-                                egui::RichText::new("󰏘  Appearance")
-                                    .size(14.0)
-                                    .color(theme.text_dim),
-                            )
-                            .fill(afill)
-                            .rounding(egui::Rounding::same(6.0))
-                            .min_size(egui::vec2(0.0, 34.0)),
-                        ).clicked() {
+                        ui.add_space(2.0);
+                        if nav_row(ui, "󰏘  Appearance", self.show_appearance).clicked() {
                             self.show_appearance = !self.show_appearance;
                         }
 
@@ -1282,15 +1328,15 @@ impl eframe::App for AppMonitor {
             .frame(
                 egui::Frame::none()
                     .fill(theme.content)
-                    .inner_margin(egui::Margin::same(18.0)),
+                    .inner_margin(egui::Margin::symmetric(28.0, 22.0)),
             )
             .show(ctx, |ui| {
                 match self.selected_section {
                     // ── Home ──────────────────────────────────────────────────
                     MenuSection::Home => {
-
+                        ui.label(section_heading("Home"));
                         ui.add_space(2.0);
-                        ui.label(label_dim("Select a section from the nav panel to get started."));
+                        ui.label(label_dim("Weather, overlay, and quick status at a glance."));
                         ui.add_space(16.0);
 
                         card_frame().show(ui, |ui| {
@@ -1301,7 +1347,7 @@ impl eframe::App for AppMonitor {
                             ui.label(
                                 egui::RichText::new(format!("󰍎  {}", self.weather_location))
                                     .size(17.0)
-                                    .color(egui::Color32::from_rgb(200, 215, 255)),
+                                    .color(t().text),
                             );
                             ui.add_space(4.0);
                             let temp_str = self.weather_temp
@@ -1311,12 +1357,12 @@ impl eframe::App for AppMonitor {
                                 ui.label(
                                     egui::RichText::new(format!("󰔄  {}", temp_str))
                                         .size(15.0)
-                                        .color(egui::Color32::from_rgb(220, 225, 255)),
+                                        .color(t().text),
                                 );
                                 ui.label(
                                     egui::RichText::new(format!("·  {}", self.weather_status))
                                         .size(14.0)
-                                        .color(egui::Color32::from_rgb(130, 140, 185)),
+                                        .color(t().text_dim),
                                 );
                             });
                         });
@@ -1353,19 +1399,19 @@ impl eframe::App for AppMonitor {
                             ui.label(
                                 egui::RichText::new(format!("󰋽  {}", crate::vr_overlay::status()))
                                     .size(13.0)
-                                    .color(egui::Color32::from_rgb(130, 140, 185)),
+                                    .color(t().text_dim),
                             );
                             ui.label(
                                 egui::RichText::new("Or control it in VR: SteamVR dashboard → Chocola tab. Watch mode reveals it when you look at your hand.")
                                     .size(12.0)
-                                    .color(egui::Color32::from_rgb(95, 105, 145)),
+                                    .color(t().text_muted),
                             );
                         });
                     }
 
                     // ── Shader Audio ─────────────────────────────────────────
                     MenuSection::ShaderAudio => {
-                        ui.label(section_heading("󰎈  Shader Audio", theme.accent));
+                        ui.label(section_heading("󰎈  Shader Audio"));
                         ui.add_space(2.0);
                         ui.label(label_dim("Captures desktop audio (Spotify, YouTube, games) and drives your avatar's shader over OSC."));
                         ui.add_space(10.0);
@@ -1648,7 +1694,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Apps ──────────────────────────────────────────────────
                     MenuSection::Apps => {
-                        ui.label(section_heading("Running Apps", theme.accent));
+                        ui.label(section_heading("Running Apps"));
                         ui.add_space(2.0);
                         ui.label(label_dim("Apps running on this PC — send them to VRChat."));
                         ui.add_space(10.0);
@@ -1677,7 +1723,7 @@ impl eframe::App for AppMonitor {
                                     ui.label(
                                         egui::RichText::new(format!("  {}", app))
                                             .size(13.0)
-                                            .color(egui::Color32::from_rgb(170, 210, 255)),
+                                            .color(t().accent_light),
                                     );
                                 }
                             });
@@ -1707,7 +1753,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Joystick ──────────────────────────────────────────────
                     MenuSection::Joystick => {
-                        ui.label(section_heading("Joystick", theme.accent));
+                        ui.label(section_heading("Joystick"));
                         ui.add_space(2.0);
 
                         ui.add_space(10.0);
@@ -1723,16 +1769,16 @@ impl eframe::App for AppMonitor {
                                 painter.circle_filled(
                                     center,
                                     radius + 2.0,
-                                    egui::Color32::from_rgb(30, 30, 52),
+                                    t().chrome,
                                 );
                                 painter.circle_stroke(
                                     center,
                                     radius,
-                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(55, 75, 140)),
+                                    egui::Stroke::new(2.0, t().accent_dim),
                                 );
 
                                 // Cross-hair guides
-                                let guide_color = egui::Color32::from_rgb(38, 42, 65);
+                                let guide_color = t().border;
                                 painter.line_segment(
                                     [center - egui::vec2(radius, 0.0), center + egui::vec2(radius, 0.0)],
                                     egui::Stroke::new(1.0, guide_color),
@@ -1767,12 +1813,12 @@ impl eframe::App for AppMonitor {
                                 painter.circle_filled(
                                     knob_pos,
                                     12.0,
-                                    egui::Color32::from_rgb(70, 130, 240),
+                                    t().accent,
                                 );
                                 painter.circle_stroke(
                                     knob_pos,
                                     12.0,
-                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(130, 180, 255)),
+                                    egui::Stroke::new(1.5, t().accent_light),
                                 );
                             });
 
@@ -1810,7 +1856,7 @@ impl eframe::App for AppMonitor {
                     // ── Spotify ───────────────────────────────────────────────
                     MenuSection::Spotify => {
                         ui.horizontal(|ui| {
-                            ui.label(section_heading("  Spotify", theme.accent));
+                            ui.label(section_heading("  Spotify"));
                             ui.add_space(2.0);
                             ui.label(label_dim("Playback control and OSC track info."));
                             if self.spotify_authenticated {
@@ -1900,7 +1946,7 @@ impl eframe::App for AppMonitor {
                                 ui.label(
                                     egui::RichText::new("Not connected")
                                         .size(15.0)
-                                        .color(egui::Color32::from_rgb(200, 160, 60)),
+                                        .color(t().accent),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(label_dim(
@@ -1933,14 +1979,14 @@ impl eframe::App for AppMonitor {
                                 ] {
                                     let selected = self.spotify_tab == tab;
                                     let fill = if selected {
-                                        egui::Color32::from_rgb(20, 80, 40)
+                                        egui::Color32::from_rgba_unmultiplied(30, 215, 96, 36)
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
                                     let color = if selected {
                                         egui::Color32::from_rgb(30, 215, 96)
                                     } else {
-                                        egui::Color32::from_rgb(130, 160, 140)
+                                        t().text_dim
                                     };
                                     if ui.add(
                                         egui::Button::new(egui::RichText::new(label).color(color).size(13.0))
@@ -1957,10 +2003,10 @@ impl eframe::App for AppMonitor {
                                 SpotifyTab::NowPlaying => {
                                     egui::ScrollArea::vertical().show(ui, |ui| {
                                         egui::Frame::none()
-                                            .fill(egui::Color32::from_rgb(14, 26, 18))
+                                            .fill(t().card)
                                             .rounding(egui::Rounding::same(8.0))
                                             .inner_margin(egui::Margin::same(14.0))
-                                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(25, 70, 40)))
+                                            .stroke(egui::Stroke::new(1.0, t().border))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     // Album art
@@ -1992,7 +2038,7 @@ impl eframe::App for AppMonitor {
                                                             ui.label(
                                                                 egui::RichText::new(&info.artist)
                                                                     .size(13.0)
-                                                                    .color(egui::Color32::from_rgb(130, 180, 150)),
+                                                                    .color(t().text_dim),
                                                             );
                                                         } else {
                                                             ui.label(label_dim("Nothing playing."));
@@ -2143,7 +2189,7 @@ impl eframe::App for AppMonitor {
                                                             fmt_ms(track.duration_ms)
                                                         ))
                                                         .size(12.0)
-                                                        .color(egui::Color32::from_rgb(120, 140, 130)),
+                                                        .color(t().text_muted),
                                                     );
                                                 });
                                             });
@@ -2188,7 +2234,7 @@ impl eframe::App for AppMonitor {
                                                 ui.label(
                                                     egui::RichText::new(format!("{}  ({} tracks)", pl.name, pl.track_count))
                                                         .size(14.0)
-                                                        .color(egui::Color32::from_rgb(200, 220, 210)),
+                                                        .color(t().text),
                                                 );
                                             });
                                         }
@@ -2229,7 +2275,7 @@ impl eframe::App for AppMonitor {
                                                                 fmt_ms(track.duration_ms)
                                                             ))
                                                             .size(12.0)
-                                                            .color(egui::Color32::from_rgb(120, 140, 130)),
+                                                            .color(t().text_muted),
                                                         );
                                                     });
                                                 });
@@ -2250,7 +2296,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Clock ─────────────────────────────────────────────────
                     MenuSection::Clock => {
-                        ui.label(section_heading("󰥔  Clock OSC", theme.accent));
+                        ui.label(section_heading("󰥔  Clock OSC"));
                         ui.add_space(2.0);
                         ui.label(label_dim("Sends the local time to VRChat."));
                         ui.add_space(10.0);
@@ -2262,7 +2308,7 @@ impl eframe::App for AppMonitor {
                                     egui::RichText::new(&time_str)
                                         .size(36.0)
                                         .strong()
-                                        .color(egui::Color32::from_rgb(255, 210, 70)),
+                                        .color(t().accent),
                                 );
                             });
                             ui.add_space(12.0);
@@ -2272,7 +2318,7 @@ impl eframe::App for AppMonitor {
                                 ui.label(
                                     egui::RichText::new("●  Sending")
                                         .size(13.0)
-                                        .color(egui::Color32::from_rgb(255, 200, 50)),
+                                        .color(t().accent_light),
                                 );
                             }
                         });
@@ -2289,7 +2335,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Media Session ─────────────────────────────────────────
                     MenuSection::MediaSession => {
-                        ui.label(section_heading("󰝚  Now Playing", theme.accent));
+                        ui.label(section_heading("󰝚  Now Playing"));
                         ui.add_space(2.0);
                         ui.label(label_dim("Windows media session, forwarded to VRChat."));
                         ui.add_space(10.0);
@@ -2298,9 +2344,9 @@ impl eframe::App for AppMonitor {
                             Some(m) => {
                                 // Playback card
                                 let card_fill = if m.is_playing {
-                                    egui::Color32::from_rgb(16, 24, 40)
+                                    t().card
                                 } else {
-                                    egui::Color32::from_rgb(22, 22, 38)
+                                    t().card
                                 };
                                 egui::Frame::none()
                                     .fill(card_fill)
@@ -2309,17 +2355,17 @@ impl eframe::App for AppMonitor {
                                     .stroke(egui::Stroke::new(
                                         1.0,
                                         if m.is_playing {
-                                            egui::Color32::from_rgb(40, 70, 140)
+                                            t().accent_dim
                                         } else {
-                                            egui::Color32::from_rgb(42, 42, 68)
+                                            t().border
                                         },
                                     ))
                                     .show(ui, |ui| {
                                         let status_text = if m.is_playing { "▶  PLAYING" } else { "⏸  PAUSED" };
                                         let status_color = if m.is_playing {
-                                            egui::Color32::from_rgb(80, 160, 255)
+                                            t().accent
                                         } else {
-                                            egui::Color32::from_rgb(100, 100, 140)
+                                            t().text_muted
                                         };
                                         ui.label(
                                             egui::RichText::new(status_text)
@@ -2345,14 +2391,14 @@ impl eframe::App for AppMonitor {
                                             ui.label(
                                                 egui::RichText::new(&artist)
                                                     .size(15.0)
-                                                    .color(egui::Color32::from_rgb(160, 175, 220)),
+                                                    .color(t().text),
                                             );
                                         }
                                         if !album.is_empty() {
                                             ui.label(
                                                 egui::RichText::new(&album)
                                                     .size(13.0)
-                                                    .color(egui::Color32::from_rgb(110, 120, 165)),
+                                                    .color(t().text_dim),
                                             );
                                         }
                                         ui.add_space(10.0);
@@ -2408,7 +2454,7 @@ impl eframe::App for AppMonitor {
                                         ui.label(
                                             egui::RichText::new("●  Active — will announce new tracks")
                                                 .size(13.0)
-                                                .color(egui::Color32::from_rgb(80, 160, 255)),
+                                                .color(t().accent),
                                         );
                                     }
                                 });
@@ -2420,7 +2466,7 @@ impl eframe::App for AppMonitor {
                                         ui.label(
                                             egui::RichText::new("󰝛  Nothing playing")
                                                 .size(18.0)
-                                                .color(egui::Color32::from_rgb(80, 90, 130)),
+                                                .color(t().text_muted),
                                         );
                                         ui.add_space(6.0);
                                         ui.label(label_dim(
@@ -2447,7 +2493,7 @@ impl eframe::App for AppMonitor {
                                 }
                                 ui.add_space(6.0);
                             }
-                            ui.label(section_heading("  VRChat", theme.accent));
+                            ui.label(section_heading("  VRChat"));
                             ui.add_space(2.0);
                             ui.label(label_dim("Status, friends and world presence."));
                             if self.vrchat_vrc_logged_in {
@@ -2470,7 +2516,7 @@ impl eframe::App for AppMonitor {
                                     ui.label(
                                         egui::RichText::new(format!("  {}", self.vrchat_vrc_display_name))
                                             .size(13.0)
-                                            .color(egui::Color32::from_rgb(130, 190, 255)),
+                                            .color(t().accent_light),
                                     );
                                 });
                             }
@@ -2480,7 +2526,7 @@ impl eframe::App for AppMonitor {
                         if !self.vrchat_vrc_logged_in && !self.vrchat_vrc_needs_2fa {
                             // ── Login form ─────────────────────────────────────
                             card_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("VRCHAT LOGIN").size(10.0).color(egui::Color32::from_rgb(75, 85, 130)));
+                                ui.label(egui::RichText::new("VRCHAT LOGIN").size(10.0).color(t().text_muted));
                                 ui.add_space(8.0);
                                 egui::Grid::new("vrc_login_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                                     ui.label(label_dim("Username"));
@@ -2503,13 +2549,13 @@ impl eframe::App for AppMonitor {
                                     ui.label(label_dim(&self.vrchat_vrc_login_status));
                                 }
                                 ui.add_space(6.0);
-                                ui.label(egui::RichText::new("Your password is never stored — only the VRChat session cookie is saved so you stay logged in (like VRCX).").size(11.0).color(egui::Color32::from_rgb(90, 100, 140)));
+                                ui.label(egui::RichText::new("Your password is never stored — only the VRChat session cookie is saved so you stay logged in (like VRCX).").size(11.0).color(t().text_muted));
                             });
 
                         } else if self.vrchat_vrc_needs_2fa {
                             // ── 2FA form ───────────────────────────────────────
                             card_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("TWO-FACTOR AUTHENTICATION").size(10.0).color(egui::Color32::from_rgb(75, 85, 130)));
+                                ui.label(egui::RichText::new("TWO-FACTOR AUTHENTICATION").size(10.0).color(t().text_muted));
                                 ui.add_space(8.0);
                                 let hint = if self.vrchat_vrc_2fa_method == "emailOtp" { "Enter the code sent to your email:" } else { "Enter your authenticator app code:" };
                                 ui.label(label_dim(hint));
@@ -2560,14 +2606,14 @@ impl eframe::App for AppMonitor {
                                             ui.image(egui::load::SizedTexture::new(tex.id(), img_size));
                                         } else {
                                             let (rect, _) = ui.allocate_exact_size(img_size, egui::Sense::hover());
-                                            ui.painter().rect_filled(rect, egui::Rounding::same(10.0), egui::Color32::from_rgb(28, 32, 55));
+                                            ui.painter().rect_filled(rect, egui::Rounding::same(10.0), t().chrome);
                                             let ch = detail.display_name.chars().next().unwrap_or('?').to_string();
                                             ui.painter().text(
                                                 rect.center(),
                                                 egui::Align2::CENTER_CENTER,
                                                 ch,
                                                 egui::FontId::proportional(40.0),
-                                                egui::Color32::from_rgb(60, 70, 110),
+                                                t().text_muted,
                                             );
                                         }
 
@@ -2639,7 +2685,7 @@ impl eframe::App for AppMonitor {
                                         ui.label(
                                             egui::RichText::new("BIO")
                                                 .size(10.0)
-                                                .color(egui::Color32::from_rgb(75, 85, 130)),
+                                                .color(t().text_muted),
                                         );
                                         ui.add_space(4.0);
                                         ui.label(label_dim(&detail.bio));
@@ -2863,138 +2909,255 @@ impl eframe::App for AppMonitor {
 
 
 
-                            // ── GRID VIEW ──────────────────────────────────────
+                            // ── LIST VIEW (VRCX-style) ─────────────────────────
                             let filter_lc = self.vrchat_friend_filter.to_lowercase();
+                            let status_filter = vrc_status_filter();
+                            let mut n_join = 0usize;
+                            let mut n_active = 0usize;
+                            let mut n_ask = 0usize;
+                            let mut n_busy = 0usize;
+                            for f in &self.vrchat_vrc_friends {
+                                match f.status.as_str() {
+                                    "join me" => n_join += 1,
+                                    "active" => n_active += 1,
+                                    "ask me" => n_ask += 1,
+                                    "busy" => n_busy += 1,
+                                    _ => {}
+                                }
+                            }
                             let online_count = self.vrchat_vrc_friends.len();
 
-                            ui.horizontal(|ui| {
-                                ui.label(label_dim(format!("{}  online", online_count)));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.add(egui::TextEdit::singleline(&mut self.vrchat_friend_filter).hint_text("🔍 Search…").desired_width(160.0));
-                                });
+                            ui.horizontal_wrapped(|ui| {
+                                for (key, label, n) in [
+                                    ("", "All", online_count),
+                                    ("join me", "Join Me", n_join),
+                                    ("active", "Active", n_active),
+                                    ("ask me", "Ask Me", n_ask),
+                                    ("busy", "Busy", n_busy),
+                                ] {
+                                    if chip(ui, &format!("{label}  {n}"), status_filter == key).clicked() {
+                                        set_vrc_status_filter(key);
+                                    }
+                                }
                             });
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vrchat_friend_filter)
+                                    .hint_text("Search name, status, or world…")
+                                    .desired_width(ui.available_width()),
+                            );
                             ui.add_space(8.0);
 
                             let mut sorted: Vec<usize> = (0..self.vrchat_vrc_friends.len())
                                 .filter(|&i| {
                                     let f = &self.vrchat_vrc_friends[i];
-                                    filter_lc.is_empty()
+                                    let status_ok = status_filter.is_empty() || f.status == status_filter;
+                                    let loc = f.location_display();
+                                    let text_ok = filter_lc.is_empty()
                                         || f.display_name.to_lowercase().contains(&filter_lc)
                                         || f.status_description.to_lowercase().contains(&filter_lc)
+                                        || loc.to_lowercase().contains(&filter_lc);
+                                    status_ok && text_ok
                                 })
                                 .collect();
-                            sorted.sort_by_key(|&i| self.vrchat_vrc_friends[i].status_priority());
-
-                            const CARD_W: f32 = 160.0;
-                            const CARD_H: f32 = 190.0;
-
-                            egui::ScrollArea::vertical().id_source("vrc_grid").show(ui, |ui| {
-                                let avail = ui.available_width();
-                                let cols  = ((avail / (CARD_W + 8.0)) as usize).max(1);
-
-                                // Draw grid using chunks
-                                for row in sorted.chunks(cols) {
-                                    ui.horizontal(|ui| {
-                                        for &orig_idx in row {
-                                            let friend = &self.vrchat_vrc_friends[orig_idx];
-                                            let status_color = status_color_for(&friend.status);
-                                            let cache_key = friend.cache_key();
-                                            let friend_id = friend.id.clone();
-                                            let friend_name = friend.display_name.clone();
-                                            let friend_status = friend.status.clone();
-                                            let friend_status_desc = friend.status_description.clone();
-                                            let friend_location = friend.location_display();
-                                            let friend_initial = friend.initial();
-
-                                            let card_resp = egui::Frame::none()
-                                                .fill(egui::Color32::from_rgb(20, 22, 40))
-                                                .rounding(egui::Rounding::same(10.0))
-                                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(36, 40, 68)))
-                                                .inner_margin(egui::Margin::same(0.0))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(CARD_W);
-                                                    ui.set_height(CARD_H);
-                                                    ui.vertical(|ui| {
-                                                        // Avatar thumbnail area (uses unified image cache)
-                                                        let (thumb_rect, _) = ui.allocate_exact_size(egui::vec2(CARD_W, 110.0), egui::Sense::hover());
-                                                        if let Some(tex) = self.vrchat_image_cache.get(&cache_key) {
-                                                            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                                                            ui.painter().image(tex.id(), thumb_rect, uv, egui::Color32::WHITE);
-                                                        } else {
-                                                            ui.painter().rect_filled(thumb_rect, egui::Rounding::same(10.0), egui::Color32::from_rgb(25, 28, 50));
-                                                            ui.painter().text(
-                                                                thumb_rect.center(),
-                                                                egui::Align2::CENTER_CENTER,
-                                                                &friend_initial,
-                                                                egui::FontId::proportional(36.0),
-                                                                egui::Color32::from_rgb(60, 90, 160),
-                                                            );
-                                                        }
-
-                                                        // Status dot bar at top of avatar
-                                                        let dot_pos = thumb_rect.min + egui::vec2(8.0, 8.0);
-                                                        ui.painter().circle_filled(dot_pos, 6.0, egui::Color32::from_rgb(10, 10, 20));
-                                                        ui.painter().circle_filled(dot_pos, 5.0, status_color);
-
-                                                        ui.add_space(4.0);
-                                                        // Name
-                                                        ui.label(
-                                                            egui::RichText::new(&friend_name)
-                                                                .size(13.0)
-                                                                .strong()
-                                                                .color(egui::Color32::WHITE),
-                                                        );
-                                                        // Status / location
-                                                        let status_str = match friend_status.as_str() {
-                                                            "join me" => "Join Me",
-                                                            "active"  => "Active",
-                                                            "ask me"  => "Ask Me",
-                                                            "busy"    => "Busy",
-                                                            other     => other,
-                                                        };
-                                                        ui.label(egui::RichText::new(status_str).size(11.0).color(status_color));
-                                                        if !friend_status_desc.is_empty() {
-                                                            ui.label(egui::RichText::new(&friend_status_desc).size(10.0).italics().color(egui::Color32::from_rgb(120, 130, 175)));
-                                                        } else {
-                                                            ui.label(egui::RichText::new(&friend_location).size(10.0).color(egui::Color32::from_rgb(100, 115, 160)));
-                                                        }
-                                                    });
-                                                });
-
-                                            // Click → fetch detail
-                                            if card_resp.response.interact(egui::Sense::click()).clicked() {
-                                                if !friend_id.is_empty() {
-                                                    self.vrchat_detail_loading = true;
-                                                    self.vrchat_detail_user = None;
-                                                    self.vrchat_action_status.clear();
-                                                    let _ = self.vrchat_vrc_cmd_sender.send(crate::vrchat_api::VRChatCommand::FetchUserDetail { user_id: friend_id });
-                                                }
-                                            }
-
-                                            ui.add_space(4.0);
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                }
-
-                                if sorted.is_empty() && !self.vrchat_vrc_friends.is_empty() {
-                                    ui.vertical_centered(|ui| {
-                                        ui.add_space(20.0);
-                                        ui.label(label_dim("No friends match the filter."));
-                                    });
-                                } else if self.vrchat_vrc_friends.is_empty() {
-                                    ui.vertical_centered(|ui| {
-                                        ui.add_space(40.0);
-                                        ui.label(label_dim("No friends online right now."));
-                                    });
-                                }
+                            sorted.sort_by(|&a, &b| {
+                                let fa = &self.vrchat_vrc_friends[a];
+                                let fb = &self.vrchat_vrc_friends[b];
+                                fa.status_priority().cmp(&fb.status_priority()).then_with(|| {
+                                    fa.display_name.to_lowercase().cmp(&fb.display_name.to_lowercase())
+                                })
                             });
+
+                            let missing: Vec<(String, String)> = self
+                                .vrchat_vrc_friends
+                                .iter()
+                                .filter_map(|f| {
+                                    let key = f.cache_key();
+                                    let url = f.best_image_url().to_string();
+                                    if url.is_empty()
+                                        || self.vrchat_image_cache.contains_key(&key)
+                                        || self.vrchat_image_pending.contains(&key)
+                                    {
+                                        None
+                                    } else {
+                                        Some((url, key))
+                                    }
+                                })
+                                .take(12)
+                                .collect();
+                            if !missing.is_empty() {
+                                for (_, key) in &missing {
+                                    self.vrchat_image_pending.insert(key.clone());
+                                }
+                                let _ = self.vrchat_vrc_cmd_sender.send(
+                                    crate::vrchat_api::VRChatCommand::FetchImages(missing),
+                                );
+                            }
+
+                            egui::ScrollArea::vertical()
+                                .id_source("vrc_list")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let mut last_group = "";
+                                    for &orig_idx in &sorted {
+                                        let friend = &self.vrchat_vrc_friends[orig_idx];
+                                        let group = match friend.status.as_str() {
+                                            "join me" => "Join Me",
+                                            "active" => "Active",
+                                            "ask me" => "Ask Me",
+                                            "busy" => "Busy",
+                                            _ => "Other",
+                                        };
+                                        if group != last_group {
+                                            ui.add_space(8.0);
+                                            ui.label(overline(group));
+                                            ui.add_space(4.0);
+                                            last_group = group;
+                                        }
+                                        let status_color = status_color_for(&friend.status);
+                                        let cache_key = friend.cache_key();
+                                        let friend_id = friend.id.clone();
+                                        let friend_name = friend.display_name.clone();
+                                        let friend_status_desc = friend.status_description.clone();
+                                        let friend_location = friend.location_display();
+                                        let friend_initial = friend.initial();
+                                        let can_join = friend.can_join();
+                                        let join_url = friend.join_url();
+                                        let sub = if !friend_status_desc.is_empty() {
+                                            friend_status_desc.clone()
+                                        } else {
+                                            friend_location.clone()
+                                        };
+
+                                        let trust = friend.trust_rank();
+                                        let platform = friend.platform_display();
+                                        let instance = friend.instance_type();
+                                        let vrc_plus = friend.tags.iter().any(|s| s == "system_supporter");
+                                        let mut joined = false;
+                                        let row = egui::Frame::none()
+                                            .fill(t().card)
+                                            .rounding(egui::Rounding::same(12.0))
+                                            .stroke(egui::Stroke::new(1.0, t().border))
+                                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let (thumb, _) = ui.allocate_exact_size(
+                                                        egui::vec2(44.0, 44.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_stroke(
+                                                        thumb.center(),
+                                                        23.0,
+                                                        egui::Stroke::new(2.0, status_color),
+                                                    );
+                                                    let photo = thumb.shrink(3.0);
+                                                    if let Some(tex) = self.vrchat_image_cache.get(&cache_key) {
+                                                        egui::Image::new(tex)
+                                                            .rounding(egui::Rounding::same(20.0))
+                                                            .paint_at(ui, photo);
+                                                    } else {
+                                                        ui.painter().circle_filled(
+                                                            photo.center(),
+                                                            18.0,
+                                                            t().chrome,
+                                                        );
+                                                        ui.painter().text(
+                                                            photo.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            &friend_initial,
+                                                            egui::FontId::proportional(16.0),
+                                                            t().text_dim,
+                                                        );
+                                                    }
+                                                    ui.add_space(10.0);
+                                                    let mid_w = (ui.available_width() - if can_join { 78.0 } else { 0.0 }).max(80.0);
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(mid_w, 44.0),
+                                                        egui::Layout::top_down(egui::Align::LEFT),
+                                                        |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(&friend_name)
+                                                                        .size(14.0)
+                                                                        .strong()
+                                                                        .color(t().text),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(trust)
+                                                                        .size(11.0)
+                                                                        .color(trust_rank_color(trust)),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(platform)
+                                                                        .size(11.0)
+                                                                        .color(t().text_muted),
+                                                                );
+                                                                if vrc_plus {
+                                                                    ui.label(
+                                                                        egui::RichText::new("VRC+")
+                                                                            .size(11.0)
+                                                                            .color(t().accent_light),
+                                                                    );
+                                                                }
+                                                                if can_join {
+                                                                    ui.label(
+                                                                        egui::RichText::new(instance)
+                                                                            .size(11.0)
+                                                                            .color(t().text_muted),
+                                                                    );
+                                                                }
+                                                            });
+                                                            let line = if !friend_status_desc.is_empty() && friend_location != "Offline" {
+                                                                format!("{sub}  ·  {friend_location}")
+                                                            } else {
+                                                                sub.clone()
+                                                            };
+                                                            ui.label(
+                                                                egui::RichText::new(line)
+                                                                    .size(12.0)
+                                                                    .color(t().text_dim),
+                                                            );
+                                                        },
+                                                    );
+                                                    if can_join {
+                                                        if ui.button("Join").clicked() {
+                                                            joined = true;
+                                                            let _ = open::that(&join_url);
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        if !joined
+                                            && row.response.interact(egui::Sense::click()).clicked()
+                                            && !friend_id.is_empty()
+                                        {
+                                            self.vrchat_detail_loading = true;
+                                            self.vrchat_detail_user = None;
+                                            self.vrchat_action_status.clear();
+                                            let _ = self.vrchat_vrc_cmd_sender.send(
+                                                crate::vrchat_api::VRChatCommand::FetchUserDetail {
+                                                    user_id: friend_id,
+                                                },
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    if sorted.is_empty() {
+                                        ui.add_space(28.0);
+                                        ui.label(label_dim(if self.vrchat_vrc_friends.is_empty() {
+                                            "No friends online right now."
+                                        } else {
+                                            "No friends match that filter."
+                                        }));
+                                    }
+                                });
                         }
                     }
 
+
                     // ── YtDl ──────────────────────────────────────────────────
                     MenuSection::YtDl => {
-                        ui.label(section_heading("󰗃  YouTube Downloader", theme.accent));
+                        ui.label(section_heading("󰗃  YouTube Downloader"));
                         ui.add_space(2.0);
                         ui.label(label_dim("Download or search YouTube audio."));
                         ui.add_space(10.0);
@@ -3080,7 +3243,7 @@ impl eframe::App for AppMonitor {
                                 ui.label(
                                     egui::RichText::new(&self.ytdl_status)
                                         .size(13.0)
-                                        .color(egui::Color32::from_rgb(130, 140, 185)),
+                                        .color(t().text_dim),
                                 );
                             }
 
@@ -3251,10 +3414,13 @@ impl eframe::App for AppMonitor {
             egui::Window::new("󰏘  Appearance")
                 .resizable(false)
                 .collapsible(false)
-                .default_width(360.0)
+                .default_width(420.0)
                 .show(ctx, |ui| {
                     ui.label(label_dim("Pick a color theme. Saved for next launch."));
                     ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
                     for id in ThemeId::ALL {
                         let selected = self.theme_id == id;
                         let colors = id.colors();
@@ -3284,6 +3450,7 @@ impl eframe::App for AppMonitor {
                         }
                         ui.add_space(6.0);
                     }
+                        });
                     ui.add_space(6.0);
                     if ui.button("Close").clicked() {
                         self.show_appearance = false;
@@ -3299,7 +3466,7 @@ impl eframe::App for AppMonitor {
                 .default_width(420.0)
                 .show(ctx, |ui| {
                     // ── App ID ──────────────────────────────────────────────
-                    ui.label(egui::RichText::new("APPLICATION ID").size(10.0).color(egui::Color32::from_rgb(75, 85, 130)));
+                    ui.label(egui::RichText::new("APPLICATION ID").size(10.0).color(t().text_muted));
                     ui.add_space(4.0);
                     if ui.add(
                         egui::TextEdit::singleline(&mut self.discord_app_id_input)
@@ -3319,7 +3486,7 @@ impl eframe::App for AppMonitor {
                     ui.add_space(8.0);
 
                     // ── Current world status ─────────────────────────────────
-                    ui.label(egui::RichText::new("CURRENT WORLD (RPC)").size(10.0).color(egui::Color32::from_rgb(75, 85, 130)));
+                    ui.label(egui::RichText::new("CURRENT WORLD (RPC)").size(10.0).color(t().text_muted));
                     ui.add_space(4.0);
 
                     let world_str = if self.vrchat_world.is_empty() || self.vrchat_world == "Not in world" {
@@ -3328,7 +3495,7 @@ impl eframe::App for AppMonitor {
                         self.vrchat_world.clone()
                     };
                     let world_color = if world_str == "Not in world" {
-                        egui::Color32::from_rgb(160, 100, 100)
+                        t().text_muted
                     } else {
                         egui::Color32::from_rgb(100, 210, 140)
                     };
@@ -3344,7 +3511,7 @@ impl eframe::App for AppMonitor {
                             self.vrchat_instance_id,
                             self.vrchat_instance_type,
                             grp_suffix,
-                        )).size(12.0).color(egui::Color32::from_rgb(130, 160, 200)));
+                        )).size(12.0).color(t().text_dim));
                     }
 
                     ui.add_space(10.0);
@@ -3352,7 +3519,7 @@ impl eframe::App for AppMonitor {
                     ui.add_space(8.0);
 
                     // ── VRCX-style presence (API) ────────────────────────────
-                    ui.label(egui::RichText::new("PRESENCE (VRCX-STYLE API)").size(10.0).color(egui::Color32::from_rgb(75, 85, 130)));
+                    ui.label(egui::RichText::new("PRESENCE (VRCX-STYLE API)").size(10.0).color(t().text_muted));
                     ui.add_space(4.0);
 
                     egui::Grid::new("presence_grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
@@ -3371,7 +3538,7 @@ impl eframe::App for AppMonitor {
                         ui.end_row();
                         if !self.vrchat_status_description.is_empty() {
                             ui.label(label_dim("Status text"));
-                            ui.label(egui::RichText::new(&self.vrchat_status_description).size(11.0).color(egui::Color32::from_rgb(160, 175, 220)));
+                            ui.label(egui::RichText::new(&self.vrchat_status_description).size(11.0).color(t().text_dim));
                             ui.end_row();
                         }
                         ui.label(label_dim("Platform"));
@@ -3384,7 +3551,7 @@ impl eframe::App for AppMonitor {
                         } else {
                             &self.vrchat_last_platform
                         };
-                        ui.label(egui::RichText::new(plat).size(11.0).color(egui::Color32::from_rgb(160, 175, 220)));
+                        ui.label(egui::RichText::new(plat).size(11.0).color(t().text));
                         ui.end_row();
                         ui.label(label_dim("Last activity"));
                         let act = if self.vrchat_last_activity.is_empty() {
@@ -3392,7 +3559,7 @@ impl eframe::App for AppMonitor {
                         } else {
                             self.vrchat_last_activity.replace('T', "  ").splitn(2, '.').next().unwrap_or("").to_string()
                         };
-                        ui.label(egui::RichText::new(act).size(11.0).color(egui::Color32::from_rgb(160, 175, 220)));
+                        ui.label(egui::RichText::new(act).size(11.0).color(t().text));
                         ui.end_row();
                     });
 
@@ -3524,7 +3691,7 @@ fn status_color_for(status: &str) -> egui::Color32 {
         "active"  => egui::Color32::from_rgb(80, 210, 100),
         "ask me"  => egui::Color32::from_rgb(255, 160, 40),
         "busy"    => egui::Color32::from_rgb(210, 60, 60),
-        _         => egui::Color32::from_rgb(100, 100, 130),
+        _         => t().text_muted,
     }
 }
 
@@ -3535,7 +3702,7 @@ fn trust_rank_color(rank: &str) -> egui::Color32 {
         "Known User"   => egui::Color32::from_rgb(255, 130, 40),
         "User"         => egui::Color32::from_rgb(80, 180, 255),
         "New User"     => egui::Color32::from_rgb(100, 200, 100),
-        _              => egui::Color32::from_rgb(140, 140, 180),
+        _              => t().text_muted,
     }
 }
 
@@ -3545,19 +3712,19 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: impl AsRef<str>) {
         ui.label(
             egui::RichText::new(label)
                 .size(12.0)
-                .color(egui::Color32::from_rgb(100, 110, 160)),
+                .color(t().text_dim),
         );
         ui.label(
             egui::RichText::new(value.as_ref())
                 .size(13.0)
-                .color(egui::Color32::from_rgb(200, 210, 255)),
+                .color(t().text),
         );
     });
     ui.add_space(2.0);
 }
 
 fn stat_row(ui: &mut egui::Ui, label: &str, value: impl AsRef<str>) {
-    ui.label(egui::RichText::new(label).size(12.0).color(egui::Color32::from_rgb(100, 110, 160)));
-    ui.label(egui::RichText::new(value.as_ref()).size(12.0).color(egui::Color32::from_rgb(200, 210, 255)));
+    ui.label(egui::RichText::new(label).size(12.0).color(t().text_dim));
+    ui.label(egui::RichText::new(value.as_ref()).size(12.0).color(t().text));
     ui.end_row();
 }
