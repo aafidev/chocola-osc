@@ -59,8 +59,14 @@ pub async fn get_weather_for_current_location(api_key_input: Option<String>) -> 
     let temp = json["main"]["temp"].as_f64();
     let weather = json["weather"][0]["description"].as_str().unwrap_or("");
     let city = json["name"].as_str().unwrap_or(&resp.city);
-    let status = if let Some(temp) = temp {
-        format!("{} in {}: {:.1}°C", weather, city, temp)
+    let status = if temp.is_some() {
+        // Location and temperature are separate fields; keep status to the
+        // description ("Overcast clouds") so the UI doesn't repeat them.
+        let mut chars = weather.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        }
     } else {
         format!("Temperature data not available for {}", city)
     };

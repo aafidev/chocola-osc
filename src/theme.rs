@@ -331,8 +331,10 @@ impl Theme {
             self.border,
             0.0,
         );
+        // bg_fill paints slider rails / checkbox wells: must contrast with the
+        // card they sit on. Buttons use weak_bg_fill.
         visuals.widgets.inactive = widget(
-            self.card,
+            self.border,
             self.card,
             self.text_dim,
             1.0,

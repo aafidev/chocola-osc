@@ -33,7 +33,7 @@ pub enum VRChatDetailTab {
     Avatars,
 }
 
-#[derive(PartialEq, Copy, Clone)]
+#[derive(PartialEq, Eq, Hash, Copy, Clone, Debug)]
 pub enum MenuSection {
     Home,
     Apps,
@@ -46,7 +46,55 @@ pub enum MenuSection {
     ShaderAudio,
     Chatbox,
     Playspace,
+    Settings,
 }
+
+impl MenuSection {
+    /// Name shown in the sidebar and as the page heading (kept identical).
+    fn title(self) -> &'static str {
+        match self {
+            MenuSection::Home => "Home",
+            MenuSection::VRChat => "VRChat",
+            MenuSection::Chatbox => "Chatbox",
+            MenuSection::Spotify => "Spotify",
+            MenuSection::MediaSession => "Media",
+            MenuSection::Playspace => "Playspace",
+            MenuSection::ShaderAudio => "Shader Audio",
+            MenuSection::Joystick => "Joystick",
+            MenuSection::Apps => "Apps",
+            MenuSection::Clock => "Clock",
+            MenuSection::YtDl => "Downloader",
+            MenuSection::Settings => "Settings",
+        }
+    }
+
+    /// Nerd Font glyph (rendered via the FiraCode Nerd fallback font).
+    fn icon(self) -> &'static str {
+        match self {
+            MenuSection::Home => "󰋜",
+            MenuSection::VRChat => "󰡉",
+            MenuSection::Chatbox => "󰍩",
+            MenuSection::Spotify => "󰓇",
+            MenuSection::MediaSession => "󰝚",
+            MenuSection::Playspace => "󰹹",
+            MenuSection::ShaderAudio => "󰎈",
+            MenuSection::Joystick => "󰊖",
+            MenuSection::Apps => "󰍹",
+            MenuSection::Clock => "󰥔",
+            MenuSection::YtDl => "󰇚",
+            MenuSection::Settings => "󰒓",
+        }
+    }
+}
+
+/// Sidebar layout: (group heading, sections). Settings is pinned separately.
+const NAV_GROUPS: &[(&str, &[MenuSection])] = &[
+    ("", &[MenuSection::Home]),
+    ("SOCIAL", &[MenuSection::VRChat, MenuSection::Chatbox]),
+    ("MUSIC", &[MenuSection::Spotify, MenuSection::MediaSession]),
+    ("VR", &[MenuSection::Playspace, MenuSection::ShaderAudio, MenuSection::Joystick]),
+    ("TOOLS", &[MenuSection::Apps, MenuSection::Clock, MenuSection::YtDl]),
+];
 
 /// Rich data sent from the main thread to the Discord RPC worker.
 struct RpcUpdate {
@@ -117,9 +165,6 @@ pub struct AppMonitor {
     pub spotify_redirect_uri: String,
 
     fonts_loaded: bool,
-    pub show_weather_settings: bool,
-    pub show_discord_settings: bool,
-    pub show_appearance: bool,
     theme_id: ThemeId,
     chocola_avatar: Option<egui::TextureHandle>,
     /// Lines from the log file containing world markers, populated on demand.
@@ -354,7 +399,7 @@ fn ease(ui: &egui::Ui, id: egui::Id, target: f32) -> f32 {
 fn nav_row(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     let th = t();
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || selected;
     let hover = ease(ui, resp.id.with("hover"), if hot { 1.0 } else { 0.0 });
@@ -638,9 +683,6 @@ impl Default for AppMonitor {
                 .unwrap_or_else(|| "http://127.0.0.1:8000/callback".to_string()),
 
             fonts_loaded: false,
-            show_weather_settings: false,
-            show_discord_settings: false,
-            show_appearance: false,
             theme_id: ThemeId::load_saved(),
             chocola_avatar: None,
             vrchat_log_sample: Vec::new(),
@@ -1254,72 +1296,44 @@ impl eframe::App for AppMonitor {
                     .stroke(egui::Stroke::NONE),
             )
             .show(ctx, |ui| {
+                // Tight, uniform row pitch (row 32 + 2) so every group fits.
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let nav_to = |ui: &mut egui::Ui, section: MenuSection, current: &mut MenuSection| {
+                    let label = format!("{}  {}", section.icon(), section.title());
+                    if nav_row(ui, &label, *current == section).clicked() {
+                        *current = section;
+                    }
+                };
+
+                // Settings pinned to the bottom; groups scroll above it.
+                egui::TopBottomPanel::bottom("nav_footer")
+                    .frame(egui::Frame::none().inner_margin(egui::Margin { top: 8.0, ..Default::default() }))
+                    .show_separator_line(true)
+                    .show_inside(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            nav_to(ui, MenuSection::Settings, &mut self.selected_section);
+                        });
+                    });
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("NAVIGATE")
-                        .size(10.0)
-                        .color(theme.text_muted),
-                );
-                ui.add_space(6.0);
-
-                let nav_items: &[(MenuSection, &str)] = &[
-                    (MenuSection::Home,         "󰋜  Home"),
-                    (MenuSection::VRChat,       "󰋎  VRChat"),
-                    (MenuSection::ShaderAudio, "󰎈  Shader Audio"),
-                    (MenuSection::Apps,         "󰍹  Apps"),
-                    (MenuSection::Joystick,     "󰊖  Joystick"),
-                    (MenuSection::Spotify,      "󰓇  Spotify"),
-                    (MenuSection::MediaSession, "󰝚  Media"),
-                    (MenuSection::Chatbox,      "󰍩  Chatbox"),
-                    (MenuSection::Playspace,    "󰹹  Playspace"),
-                    (MenuSection::Clock,        "󰥔  Clock"),
-                    (MenuSection::YtDl,         "󰗃  yt-dl"),
-                ];
-
-                ui.with_layout(
-                    egui::Layout::top_down_justified(egui::Align::LEFT),
-                    |ui| {
-                        for (section, label) in nav_items {
-                            if nav_row(ui, label, self.selected_section == *section).clicked() {
-                                self.selected_section = *section;
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            for (group, sections) in NAV_GROUPS {
+                                if !group.is_empty() {
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        ui.label(overline(*group));
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                                for section in *sections {
+                                    nav_to(ui, *section, &mut self.selected_section);
+                                }
                             }
-                            ui.add_space(2.0);
-                        }
-                    },
-                );
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.label(
-                    egui::RichText::new("SETTINGS")
-                        .size(10.0)
-                        .color(theme.text_muted),
-                );
-                ui.add_space(6.0);
-
-                ui.with_layout(
-                    egui::Layout::top_down_justified(egui::Align::LEFT),
-                    |ui| {
-                        if nav_row(ui, "󰙯  Discord RPC", self.show_discord_settings).clicked() {
-                            self.show_discord_settings = !self.show_discord_settings;
-                        }
-                        ui.add_space(2.0);
-                        if nav_row(ui, "󰖐  Weather API", self.show_weather_settings).clicked() {
-                            self.show_weather_settings = !self.show_weather_settings;
-                        }
-                        ui.add_space(2.0);
-                        if nav_row(ui, "󰏘  Appearance", self.show_appearance).clicked() {
-                            self.show_appearance = !self.show_appearance;
-                        }
-
-
-                    },
-                );
-                    }); // ScrollArea
+                        });
+                    });
             });
 
         // ── Central content panel ─────────────────────────────────────────────
@@ -1330,89 +1344,20 @@ impl eframe::App for AppMonitor {
                     .inner_margin(egui::Margin::symmetric(28.0, 22.0)),
             )
             .show(ctx, |ui| {
-                match self.selected_section {
+                // Each page gets its own id scope so scroll offsets and other
+                // widget state don't leak from one page to the next.
+                let section = self.selected_section;
+                // Readable line lengths on wide / maximized windows.
+                ui.set_max_width(ui.available_width().min(1180.0));
+                ui.push_id(section, |ui| match section {
                     MenuSection::Chatbox => self.chatbox_page(ui),
                     MenuSection::Playspace => playspace_page(ui),
-                    // ── Home ──────────────────────────────────────────────────
-                    MenuSection::Home => {
-                        ui.label(section_heading("Home"));
-                        ui.add_space(2.0);
-                        ui.label(label_dim("Weather, overlay, and quick status at a glance."));
-                        ui.add_space(16.0);
-
-                        card_frame().show(ui, |ui| {
-                            ui.label(
-                                overline("WEATHER"),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(format!("󰍎  {}", self.weather_location))
-                                    .size(17.0)
-                                    .color(t().text),
-                            );
-                            ui.add_space(4.0);
-                            let temp_str = self.weather_temp
-                                .map(|t| format!("{:.1}°C", t))
-                                .unwrap_or_else(|| "N/A".to_string());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("󰔄  {}", temp_str))
-                                        .size(15.0)
-                                        .color(t().text),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("·  {}", self.weather_status))
-                                        .size(14.0)
-                                        .color(t().text_dim),
-                                );
-                            });
-                        });
-
-                        ui.add_space(12.0);
-                        card_frame().show(ui, |ui| {
-                            ui.label(
-                                overline("STEAMVR OVERLAY"),
-                            );
-                            ui.add_space(8.0);
-                            let mut on = crate::vr_overlay::enabled();
-                            if switch(ui, &mut on, "Show Chocola VR overlay").changed() {
-                                crate::vr_overlay::set_enabled(on);
-                            }
-                            ui.add_space(6.0);
-                            ui.label(
-                                overline("ATTACH TO"),
-                            );
-                            ui.add_space(2.0);
-                            let cur = crate::vr_overlay::attach();
-                            let shown = crate::vr_overlay::panel_shown();
-                            ui.horizontal(|ui| {
-                                for (mode, label) in [(0u8, "󰏶  Left hand"), (1, "󰏶  Right hand"), (2, "󰍹  World")] {
-                                    if ui.selectable_label(shown && cur == mode, label).clicked() {
-                                        crate::vr_overlay::set_attach(mode);
-                                        crate::vr_overlay::set_panel_shown(true);
-                                    }
-                                }
-                                if ui.button("Close").clicked() {
-                                    crate::vr_overlay::set_panel_shown(false);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(format!("󰋽  {}", crate::vr_overlay::status()))
-                                    .size(13.0)
-                                    .color(t().text_dim),
-                            );
-                            ui.label(
-                                egui::RichText::new("Or control it in VR: SteamVR dashboard → Chocola tab. Watch mode reveals it when you look at your hand.")
-                                    .size(12.0)
-                                    .color(t().text_muted),
-                            );
-                        });
-                    }
+                    MenuSection::Home => self.home_page(ui),
+                    MenuSection::Settings => self.settings_page(ui),
 
                     // ── Shader Audio ─────────────────────────────────────────
                     MenuSection::ShaderAudio => {
-                        ui.label(section_heading("󰎈  Shader Audio"));
+                        ui.label(section_heading(MenuSection::ShaderAudio.title()));
                         ui.add_space(2.0);
                         ui.label(label_dim("Captures desktop audio (Spotify, YouTube, games) and drives your avatar's shader over OSC."));
                         ui.add_space(10.0);
@@ -1695,7 +1640,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Apps ──────────────────────────────────────────────────
                     MenuSection::Apps => {
-                        ui.label(section_heading("Running Apps"));
+                        ui.label(section_heading(MenuSection::Apps.title()));
                         ui.add_space(2.0);
                         ui.label(label_dim("Apps running on this PC — send them to VRChat."));
                         ui.add_space(10.0);
@@ -1754,7 +1699,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Joystick ──────────────────────────────────────────────
                     MenuSection::Joystick => {
-                        ui.label(section_heading("Joystick"));
+                        ui.label(section_heading(MenuSection::Joystick.title()));
                         ui.add_space(2.0);
 
                         ui.add_space(10.0);
@@ -1857,7 +1802,7 @@ impl eframe::App for AppMonitor {
                     // ── Spotify ───────────────────────────────────────────────
                     MenuSection::Spotify => {
                         ui.horizontal(|ui| {
-                            ui.label(section_heading("  Spotify"));
+                            ui.label(section_heading(MenuSection::Spotify.title()));
                             ui.add_space(2.0);
                             ui.label(label_dim("Playback control and OSC track info."));
                             if self.spotify_authenticated {
@@ -2297,7 +2242,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Clock ─────────────────────────────────────────────────
                     MenuSection::Clock => {
-                        ui.label(section_heading("󰥔  Clock OSC"));
+                        ui.label(section_heading(MenuSection::Clock.title()));
                         ui.add_space(2.0);
                         ui.label(label_dim("Sends the local time to VRChat."));
                         ui.add_space(10.0);
@@ -2336,7 +2281,7 @@ impl eframe::App for AppMonitor {
 
                     // ── Media Session ─────────────────────────────────────────
                     MenuSection::MediaSession => {
-                        ui.label(section_heading("󰝚  Now Playing"));
+                        ui.label(section_heading(MenuSection::MediaSession.title()));
                         ui.add_space(2.0);
                         ui.label(label_dim("Windows media session, forwarded to VRChat."));
                         ui.add_space(10.0);
@@ -2483,7 +2428,7 @@ impl eframe::App for AppMonitor {
                                 }
                                 ui.add_space(6.0);
                             }
-                            ui.label(section_heading("  VRChat"));
+                            ui.label(section_heading(MenuSection::VRChat.title()));
                             ui.add_space(2.0);
                             ui.label(label_dim("Status, friends and world presence."));
                             if self.vrchat_vrc_logged_in {
@@ -3147,7 +3092,7 @@ impl eframe::App for AppMonitor {
 
                     // ── YtDl ──────────────────────────────────────────────────
                     MenuSection::YtDl => {
-                        ui.label(section_heading("󰗃  YouTube Downloader"));
+                        ui.label(section_heading(MenuSection::YtDl.title()));
                         ui.add_space(2.0);
                         ui.label(label_dim("Download or search YouTube audio."));
                         ui.add_space(10.0);
@@ -3356,213 +3301,8 @@ impl eframe::App for AppMonitor {
                                 });
                         });
                     }
-                }
+                });
             });
-
-        // ── Weather settings window ────────────────────────────────────────────
-        if self.show_weather_settings {
-            egui::Window::new("󰖐  Weather Settings")
-                .resizable(false)
-                .collapsible(false)
-                .default_width(300.0)
-                .show(ctx, |ui| {
-                    ui.label(label_dim(
-                        "Paste your OpenWeatherMap API key. It is stored encrypted for this Windows user.",
-                    ));
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.weather_api_key_input)
-                                .password(true)
-                                .hint_text("API key…")
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        crate::secrets::set(
-                            crate::secrets::WEATHER_API_KEY,
-                            &self.weather_api_key_input,
-                        );
-                    }
-                    ui.add_space(6.0);
-                    if ui.button("Get a free OpenWeatherMap key").clicked() {
-                        let _ = open::that("https://home.openweathermap.org/api_keys");
-                    }
-                    ui.add_space(4.0);
-                    ui.label(label_dim("Saved encrypted in %APPDATA%\\Chocola (Windows DPAPI)."));
-                    ui.add_space(8.0);
-                    switch(ui, &mut self.weather_osc_enabled, "Send weather to VRChat via OSC");
-                    ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
-                        self.show_weather_settings = false;
-                    }
-                });
-        }
-
-        // ── Appearance / theme picker ─────────────────────────────────────────
-        if self.show_appearance {
-            egui::Window::new("󰏘  Appearance")
-                .resizable(false)
-                .collapsible(false)
-                .default_width(420.0)
-                .show(ctx, |ui| {
-                    ui.label(label_dim("Pick a color theme. Saved for next launch."));
-                    ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(420.0)
-                        .show(ui, |ui| {
-                    for id in ThemeId::ALL {
-                        let selected = self.theme_id == id;
-                        let colors = id.colors();
-                        let fill = if selected { colors.accent_dim } else { colors.card };
-                        let resp = ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(format!("{}  —  {}", id.name(), id.blurb()))
-                                    .size(13.0)
-                                    .color(colors.text),
-                            )
-                            .fill(fill)
-                            .rounding(egui::Rounding::same(8.0))
-                            .min_size(egui::vec2(0.0, 36.0)),
-                        );
-                        ui.horizontal(|ui| {
-                            for swatch in [colors.chrome, colors.card, colors.accent, colors.accent_light] {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(18.0, 10.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(rect, 3.0, swatch);
-                            }
-                        });
-                        if resp.clicked() {
-                            self.theme_id = id;
-                            id.save();
-                        }
-                        ui.add_space(6.0);
-                    }
-                        });
-                    ui.add_space(6.0);
-                    if ui.button("Close").clicked() {
-                        self.show_appearance = false;
-                    }
-                });
-        }
-
-        // ── Discord RPC settings window ───────────────────────────────────────
-        if self.show_discord_settings {
-            egui::Window::new("  Discord RPC Settings")
-                .resizable(true)
-                .collapsible(false)
-                .default_width(420.0)
-                .show(ctx, |ui| {
-                    // ── App ID ──────────────────────────────────────────────
-                    ui.label(egui::RichText::new("APPLICATION ID").size(10.0).color(t().text_muted));
-                    ui.add_space(4.0);
-                    if ui.add(
-                        egui::TextEdit::singleline(&mut self.discord_app_id_input)
-                            .hint_text("Discord App ID…")
-                            .desired_width(ui.available_width()),
-                    ).changed() {
-                        crate::secrets::set(
-                            crate::secrets::DISCORD_APP_ID,
-                            &self.discord_app_id_input,
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.label(label_dim("Rename the app in Discord Developer Portal → your app → change name there."));
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // ── Current world status ─────────────────────────────────
-                    ui.label(egui::RichText::new("CURRENT WORLD (RPC)").size(10.0).color(t().text_muted));
-                    ui.add_space(4.0);
-
-                    let world_str = if self.vrchat_world.is_empty() || self.vrchat_world == "Not in world" {
-                        "Not in world".to_string()
-                    } else {
-                        self.vrchat_world.clone()
-                    };
-                    let world_color = if world_str == "Not in world" {
-                        t().text_muted
-                    } else {
-                        egui::Color32::from_rgb(100, 210, 140)
-                    };
-                    ui.label(egui::RichText::new(&world_str).size(15.0).strong().color(world_color));
-
-                    if !self.vrchat_instance_id.is_empty() {
-                        let grp_suffix = match &self.vrchat_world_group_name {
-                            Some(g) if !g.is_empty() => format!(" · {}", g),
-                            _ => String::new(),
-                        };
-                        ui.label(egui::RichText::new(format!(
-                            "#{} · {}{}",
-                            self.vrchat_instance_id,
-                            self.vrchat_instance_type,
-                            grp_suffix,
-                        )).size(12.0).color(t().text_dim));
-                    }
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // ── VRCX-style presence (API) ────────────────────────────
-                    ui.label(egui::RichText::new("PRESENCE (VRCX-STYLE API)").size(10.0).color(t().text_muted));
-                    ui.add_space(4.0);
-
-                    egui::Grid::new("presence_grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
-                        ui.label(label_dim("State"));
-                        let state_disp = match self.vrchat_user_state.as_str() {
-                            "active" => "In game",
-                            "online" => "On website",
-                            "offline" => "Offline",
-                            other => other,
-                        };
-                        ui.label(egui::RichText::new(state_disp).size(11.0).color(egui::Color32::from_rgb(100, 210, 140)));
-                        ui.end_row();
-                        ui.label(label_dim("Status"));
-                        let status_disp = if self.vrchat_status.is_empty() { "—" } else { &self.vrchat_status };
-                        ui.label(egui::RichText::new(status_disp).size(11.0).color(status_color_for(status_disp)));
-                        ui.end_row();
-                        if !self.vrchat_status_description.is_empty() {
-                            ui.label(label_dim("Status text"));
-                            ui.label(egui::RichText::new(&self.vrchat_status_description).size(11.0).color(t().text_dim));
-                            ui.end_row();
-                        }
-                        ui.label(label_dim("Platform"));
-                        let plat = if self.vrchat_last_platform.contains("standalonewindows") {
-                            "PC"
-                        } else if self.vrchat_last_platform.contains("android") {
-                            "Quest / Android"
-                        } else if self.vrchat_last_platform.is_empty() {
-                            "—"
-                        } else {
-                            &self.vrchat_last_platform
-                        };
-                        ui.label(egui::RichText::new(plat).size(11.0).color(t().text));
-                        ui.end_row();
-                        ui.label(label_dim("Last activity"));
-                        let act = if self.vrchat_last_activity.is_empty() {
-                            "—".to_string()
-                        } else {
-                            self.vrchat_last_activity.replace('T', "  ").splitn(2, '.').next().unwrap_or("").to_string()
-                        };
-                        ui.label(egui::RichText::new(act).size(11.0).color(t().text));
-                        ui.end_row();
-                    });
-
-                    ui.add_space(6.0);
-                    ui.label(label_dim("Presence is polled from the VRChat API every 10 s — no log parsing."));
-
-                    ui.add_space(10.0);
-                    if ui.button("Close").clicked() {
-                        self.show_discord_settings = false;
-                        self.vrchat_log_sample.clear();
-                    }
-                });
-        }
 
         // ── Spotify auth modal ─────────────────────────────────────────────────
         // Only shown when the auto-capture server couldn't bind (fallback mode).
@@ -3794,7 +3534,7 @@ impl AppMonitor {
     fn chatbox_page(&mut self, ui: &mut egui::Ui) {
         use crate::chatbox::{self, Track, MAX_CHARS, MAX_LINES, MIN_INTERVAL_S};
 
-        ui.label(section_heading("Chatbox"));
+        ui.label(section_heading(MenuSection::Chatbox.title()));
         ui.add_space(2.0);
         ui.label(label_dim("Design how your music shows up in the VRChat chatbox."));
         ui.add_space(16.0);
@@ -3825,10 +3565,9 @@ impl AppMonitor {
             let chars = filled.chars().count();
             let lines = filled.lines().count();
 
-            ui.columns(2, |cols| {
-                // Editor
-                card_frame().show(&mut cols[0], |ui| {
-                    ui.set_width(ui.available_width());
+            card_row(ui, "chatbox_row", 2, |i, ui| {
+                if i == 0 {
+                    // Editor
                     ui.label(overline("MESSAGE"));
                     ui.add_space(8.0);
                     let resp = ui.add(
@@ -3860,19 +3599,14 @@ impl AppMonitor {
                         .size(12.0)
                         .color(if over { egui::Color32::from_rgb(230, 90, 90) } else { t().text_dim }),
                     );
-                });
-
-                // Right column: preview (VRChat's dark bubble, same on every
-                // theme) stacked over the send controls, to balance the editor.
-                let right = &mut cols[1];
-                card_frame().show(right, |ui| {
-                    ui.set_width(ui.available_width());
+                } else {
+                    // Preview: VRChat's dark bubble, identical on every theme.
                     ui.label(overline(if live_track.is_some() {
                         "PREVIEW  ·  NOW PLAYING"
                     } else {
                         "PREVIEW  ·  SAMPLE TRACK"
                     }));
-                    ui.add_space(10.0);
+                    ui.add_space(18.0);
                     ui.vertical_centered(|ui| {
                         egui::Frame::none()
                             .fill(egui::Color32::from_rgba_unmultiplied(16, 16, 20, 235))
@@ -3890,29 +3624,29 @@ impl AppMonitor {
                                 );
                             });
                     });
-                    ui.add_space(4.0);
-                });
-                right.add_space(12.0);
-                card_frame().show(right, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(overline("SEND"));
-                    ui.add_space(8.0);
-                    changed |= switch(ui, &mut self.chatbox.live, "Live updates while music plays")
+                }
+            });
+            ui.add_space(12.0);
+
+            // Send: one full-width bar.
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    changed |= switch(ui, &mut self.chatbox.live, "Live updates").changed();
+                    ui.add_space(16.0);
+                    ui.label(label_dim("every"));
+                    ui.spacing_mut().slider_width = 140.0;
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.chatbox.interval_s, MIN_INTERVAL_S..=10.0)
+                                .step_by(0.5)
+                                .suffix(" s"),
+                        )
                         .changed();
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(label_dim("Every"));
-                        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.chatbox.interval_s, MIN_INTERVAL_S..=10.0)
-                                    .step_by(0.5)
-                                    .suffix(" s"),
-                            )
-                            .changed();
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Clear").clicked() {
+                            self.send_chatbox(String::new(), false);
+                        }
                         let send = ui
                             .add_enabled(live_track.is_some(), egui::Button::new("󰚰  Send once"))
                             .on_disabled_hover_text("Nothing is playing");
@@ -3922,20 +3656,17 @@ impl AppMonitor {
                                 self.send_chatbox(msg, true);
                             }
                         }
-                        if ui.button("Clear").clicked() {
-                            self.send_chatbox(String::new(), false);
-                        }
                     });
-                    ui.add_space(6.0);
-                    let state = if live_track.is_none() {
-                        "Nothing playing. Start Spotify or any media player.".to_string()
-                    } else if self.chatbox_last_sent.is_empty() {
-                        "Ready.".to_string()
-                    } else {
-                        format!("Last sent {} s ago.", self.chatbox_last_send.elapsed().as_secs())
-                    };
-                    ui.label(label_dim(state));
                 });
+                ui.add_space(6.0);
+                let state = if live_track.is_none() {
+                    "Nothing playing. Start Spotify or any media player.".to_string()
+                } else if self.chatbox_last_sent.is_empty() {
+                    "Ready.".to_string()
+                } else {
+                    format!("Last sent {} s ago.", self.chatbox_last_send.elapsed().as_secs())
+                };
+                ui.label(label_dim(state));
             });
         });
 
@@ -3949,7 +3680,7 @@ impl AppMonitor {
 fn playspace_page(ui: &mut egui::Ui) {
     use crate::playspace;
 
-    ui.label(section_heading("Playspace"));
+    ui.label(section_heading(MenuSection::Playspace.title()));
     ui.add_space(2.0);
     ui.label(label_dim("Move yourself, and your avatar, up or down in VR."));
     ui.add_space(16.0);
@@ -4018,4 +3749,362 @@ fn playspace_page(ui: &mut egui::Ui) {
             .color(t().text_muted),
         );
     });
+}
+
+// ── Page header + small shared pieces ─────────────────────────────────────────
+fn page_header(ui: &mut egui::Ui, section: MenuSection, blurb: &str) {
+    ui.label(section_heading(section.title()));
+    ui.add_space(2.0);
+    ui.label(label_dim(blurb));
+    ui.add_space(16.0);
+}
+
+/// Small text button that jumps to another page ("Open Chatbox →").
+fn jump(ui: &mut egui::Ui, to: MenuSection, current: &mut MenuSection) {
+    let label = format!("{}  {}", to.icon(), to.title());
+    if ui.button(label).clicked() {
+        *current = to;
+    }
+}
+
+/// Thin rounded progress line.
+fn progress_line(ui: &mut egui::Ui, frac: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, t().border);
+    let mut fill = rect;
+    fill.set_width(rect.width() * frac.clamp(0.0, 1.0));
+    p.rect_filled(fill, 2.0, t().accent);
+}
+
+/// Cards side by side with equal heights. egui lays out in one pass, so the
+/// tallest natural content height is remembered from the previous frame and
+/// applied as every card's min height (cards still shrink when content does).
+fn card_row(ui: &mut egui::Ui, id: &str, n: usize, mut add: impl FnMut(usize, &mut egui::Ui)) {
+    let key = ui.id().with(id);
+    let target: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+    let mut tallest = 0.0f32;
+    ui.columns(n, |cols| {
+        for (i, col) in cols.iter_mut().enumerate() {
+            card_frame().show(col, |ui| {
+                ui.set_width(ui.available_width());
+                // set_min_height extends from the cursor, so apply it first;
+                // the cursor (unaffected by it) then gives the natural height.
+                let top = ui.cursor().top();
+                ui.set_min_height(target);
+                add(i, ui);
+                let natural = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+                tallest = tallest.max(natural);
+            });
+        }
+    });
+    if (tallest - target).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(key, tallest));
+        ui.ctx().request_repaint();
+    }
+}
+
+fn fmt_secs_short(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+// ── Home: a dashboard of everything, each tile linking to its page ───────────
+impl AppMonitor {
+    fn home_page(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, MenuSection::Home, "Everything at a glance.");
+        let track = self.current_track();
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card_row(ui, "home_row1", 2, |i, ui| match i {
+                0 => self.home_music(ui, &track),
+                _ => self.home_vrchat(ui),
+            });
+            ui.add_space(12.0);
+            card_row(ui, "home_row2", 2, |i, ui| match i {
+                0 => self.home_weather(ui),
+                _ => self.home_steamvr(ui),
+            });
+        });
+    }
+
+    fn home_music(&mut self, ui: &mut egui::Ui, track: &Option<crate::chatbox::Track>) {
+        ui.label(overline("NOW PLAYING"));
+        ui.add_space(8.0);
+        match track {
+            Some(tr) => {
+                ui.label(egui::RichText::new(&tr.title).size(17.0).strong().color(t().text));
+                if !tr.artist.is_empty() {
+                    ui.label(egui::RichText::new(&tr.artist).size(13.0).color(t().text_dim));
+                }
+                ui.add_space(10.0);
+                let frac = if tr.duration_s > 0.0 { (tr.position_s / tr.duration_s) as f32 } else { 0.0 };
+                progress_line(ui, frac);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}  {} / {}",
+                        if tr.playing { "▶" } else { "‖" },
+                        fmt_secs_short(tr.position_s),
+                        fmt_secs_short(tr.duration_s)
+                    ))
+                    .size(12.0)
+                    .monospace()
+                    .color(t().text_muted),
+                );
+            }
+            None => {
+                ui.label(label_dim("Nothing playing."));
+            }
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            jump(ui, MenuSection::Spotify, &mut self.selected_section);
+            jump(ui, MenuSection::Chatbox, &mut self.selected_section);
+            if self.chatbox.live {
+                ui.label(egui::RichText::new("●  Live").size(12.0).color(t().accent));
+            }
+        });
+    }
+
+    fn home_vrchat(&mut self, ui: &mut egui::Ui) {
+        ui.label(overline("VRCHAT"));
+        ui.add_space(8.0);
+        if self.vrchat_vrc_logged_in {
+            ui.horizontal(|ui| {
+                let color = status_color_for(&self.vrchat_status);
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, color);
+                ui.label(
+                    egui::RichText::new(&self.vrchat_vrc_display_name)
+                        .size(17.0)
+                        .strong()
+                        .color(t().text),
+                );
+            });
+            let world = if self.vrchat_world.is_empty() { "Not in a world" } else { self.vrchat_world.as_str() };
+            ui.label(egui::RichText::new(world).size(13.0).color(t().text_dim));
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(format!("{}", self.vrchat_vrc_friends.len()))
+                    .size(22.0)
+                    .strong()
+                    .color(t().text),
+            );
+            ui.label(egui::RichText::new("friends online").size(12.0).color(t().text_muted));
+        } else {
+            ui.label(label_dim("Not signed in."));
+        }
+        ui.add_space(10.0);
+        jump(ui, MenuSection::VRChat, &mut self.selected_section);
+    }
+
+    fn home_weather(&mut self, ui: &mut egui::Ui) {
+        ui.label(overline("WEATHER"));
+        ui.add_space(6.0);
+        let temp = self.weather_temp.map(|t| format!("{t:.0}°")).unwrap_or_else(|| "—".into());
+        ui.label(egui::RichText::new(temp).size(38.0).strong().color(t().text));
+        ui.label(egui::RichText::new(&self.weather_location).size(14.0).color(t().text));
+        ui.label(egui::RichText::new(&self.weather_status).size(12.0).color(t().text_dim));
+    }
+
+    fn home_steamvr(&mut self, ui: &mut egui::Ui) {
+        ui.label(overline("STEAMVR"));
+        ui.add_space(8.0);
+        let mut on = crate::vr_overlay::enabled();
+        if switch(ui, &mut on, "Chocola overlay").changed() {
+            crate::vr_overlay::set_enabled(on);
+        }
+        ui.add_space(8.0);
+        let cur = crate::vr_overlay::attach();
+        let shown = crate::vr_overlay::panel_shown();
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [(0u8, "Left hand"), (1, "Right hand"), (2, "World")] {
+                if chip(ui, label, shown && cur == mode).clicked() {
+                    crate::vr_overlay::set_attach(mode);
+                    crate::vr_overlay::set_panel_shown(true);
+                }
+            }
+            if shown && chip(ui, "Hide", false).clicked() {
+                crate::vr_overlay::set_panel_shown(false);
+            }
+        });
+        ui.add_space(6.0);
+        let mut line = crate::vr_overlay::status();
+        if crate::playspace::connected() && crate::playspace::applied_mm() != 0 {
+            line.push_str(&format!("  ·  playspace {:+.1} cm", crate::playspace::applied_mm() as f32 / 10.0));
+        }
+        ui.label(egui::RichText::new(line).size(12.0).color(t().text_muted));
+        ui.add_space(10.0);
+        jump(ui, MenuSection::Playspace, &mut self.selected_section);
+    }
+
+    // ── Settings: appearance, weather, Discord (formerly floating windows) ──
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, MenuSection::Settings, "Appearance and connected services.");
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(overline("APPEARANCE"));
+                ui.add_space(10.0);
+                self.theme_grid(ui);
+            });
+            ui.add_space(12.0);
+
+            card_row(ui, "settings_row", 2, |i, ui| {
+                if i == 0 {
+                    ui.label(overline("WEATHER"));
+                    ui.add_space(8.0);
+                    ui.label(label_dim("OpenWeatherMap API key, stored encrypted for this Windows user."));
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.weather_api_key_input)
+                                .password(true)
+                                .hint_text("API key…")
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
+                    {
+                        crate::secrets::set(crate::secrets::WEATHER_API_KEY, &self.weather_api_key_input);
+                    }
+                    ui.add_space(6.0);
+                    if ui.button("Get a free key").clicked() {
+                        let _ = open::that("https://home.openweathermap.org/api_keys");
+                    }
+                    ui.add_space(10.0);
+                    switch(ui, &mut self.weather_osc_enabled, "Send weather to the VRChat chatbox");
+                    return;
+                }
+                {
+                    ui.label(overline("DISCORD RICH PRESENCE"));
+                    ui.add_space(8.0);
+                    ui.label(label_dim("Discord application ID. Rename the app in the Discord Developer Portal."));
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.discord_app_id_input)
+                                .hint_text("Application ID…")
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
+                    {
+                        crate::secrets::set(crate::secrets::DISCORD_APP_ID, &self.discord_app_id_input);
+                    }
+                    ui.add_space(12.0);
+                    ui.label(overline("SHOWING NOW"));
+                    ui.add_space(6.0);
+                    egui::Grid::new("presence_grid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        let world = if self.vrchat_world.is_empty() || self.vrchat_world == "Not in world" {
+                            "—".to_string()
+                        } else {
+                            match &self.vrchat_world_group_name {
+                                Some(g) if !g.is_empty() => format!("{} · {}", self.vrchat_world, g),
+                                _ => self.vrchat_world.clone(),
+                            }
+                        };
+                        let state = match self.vrchat_user_state.as_str() {
+                            "active" => "In game",
+                            "online" => "On website",
+                            "offline" | "" => "Offline",
+                            other => other,
+                        };
+                        let platform = if self.vrchat_last_platform.contains("standalonewindows") {
+                            "PC"
+                        } else if self.vrchat_last_platform.contains("android") {
+                            "Quest / Android"
+                        } else if self.vrchat_last_platform.is_empty() {
+                            "—"
+                        } else {
+                            self.vrchat_last_platform.as_str()
+                        };
+                        let status = if self.vrchat_status.is_empty() { "—" } else { self.vrchat_status.as_str() };
+                        let rows: [(&str, String, egui::Color32); 5] = [
+                            ("World", world, t().text),
+                            ("Instance", if self.vrchat_instance_type.is_empty() { "—".into() } else { self.vrchat_instance_type.clone() }, t().text),
+                            ("State", state.to_string(), t().text),
+                            ("Status", status.to_string(), status_color_for(status)),
+                            ("Platform", platform.to_string(), t().text),
+                        ];
+                        for (k, v, c) in rows {
+                            ui.label(label_dim(k));
+                            ui.label(egui::RichText::new(v).size(13.0).color(c));
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Presence is read from the VRChat API every 10 s.")
+                            .size(11.0)
+                            .color(t().text_muted),
+                    );
+                }
+            });
+        });
+    }
+
+    /// Theme picker: each tile is a miniature of the app in that theme.
+    fn theme_grid(&mut self, ui: &mut egui::Ui) {
+        const GAP: f32 = 12.0;
+        let width = ui.available_width();
+        let cols = ((width + GAP) / (180.0 + GAP)).floor().max(1.0) as usize;
+        let tile_w = (width - GAP * (cols as f32 - 1.0)) / cols as f32;
+        for row in ThemeId::ALL.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                for &id in row {
+                    let c = id.colors();
+                    let selected = self.theme_id == id;
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile_w, 92.0), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter_at(rect.expand(2.0));
+                    p.rect_filled(rect, 10.0, c.bg);
+                    // mini sidebar + card + accent pill
+                    let side = egui::Rect::from_min_size(rect.min, egui::vec2(28.0, rect.height()));
+                    p.rect_filled(side, egui::Rounding { nw: 10.0, sw: 10.0, ne: 0.0, se: 0.0 }, c.chrome);
+                    let pill = egui::Rect::from_min_size(side.min + egui::vec2(6.0, 12.0), egui::vec2(16.0, 6.0));
+                    p.rect_filled(pill, 3.0, c.accent);
+                    let card = egui::Rect::from_min_max(
+                        egui::pos2(side.right() + 10.0, rect.top() + 10.0),
+                        egui::pos2(rect.right() - 10.0, rect.top() + 42.0),
+                    );
+                    p.rect_filled(card, 6.0, c.card);
+                    p.circle_filled(card.left_center() + egui::vec2(12.0, 0.0), 5.0, c.accent);
+                    p.rect_filled(
+                        egui::Rect::from_min_size(card.left_center() + egui::vec2(24.0, -2.0), egui::vec2((card.width() - 40.0).max(10.0) * 0.6, 4.0)),
+                        2.0,
+                        c.text_dim,
+                    );
+                    p.text(
+                        egui::pos2(side.right() + 10.0, rect.bottom() - 34.0),
+                        egui::Align2::LEFT_TOP,
+                        id.name(),
+                        egui::FontId::proportional(14.0),
+                        c.text,
+                    );
+                    p.text(
+                        egui::pos2(side.right() + 10.0, rect.bottom() - 17.0),
+                        egui::Align2::LEFT_TOP,
+                        id.blurb(),
+                        egui::FontId::proportional(11.0),
+                        c.text_dim,
+                    );
+                    let stroke = if selected {
+                        egui::Stroke::new(2.0, t().accent)
+                    } else if resp.hovered() {
+                        egui::Stroke::new(1.0, t().text_muted)
+                    } else {
+                        egui::Stroke::new(1.0, t().border)
+                    };
+                    p.rect_stroke(rect, 10.0, stroke);
+                    if resp.clicked() {
+                        self.theme_id = id;
+                        id.save();
+                    }
+                }
+            });
+            ui.add_space(GAP);
+        }
+    }
 }
