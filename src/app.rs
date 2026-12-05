@@ -19,6 +19,8 @@ use open;
 use rfd::FileDialog;
 use std::path::PathBuf;
 
+mod social;
+
 
 #[derive(PartialEq, Copy, Clone)]
 pub enum LibraryTab {
@@ -35,11 +37,6 @@ struct NowArt {
     rgba: std::sync::Arc<image::RgbaImage>,
 }
 
-#[derive(PartialEq, Copy, Clone)]
-pub enum VRChatDetailTab {
-    Info,
-    Avatars,
-}
 
 #[derive(PartialEq, Eq, Hash, Copy, Clone, Debug)]
 pub enum MenuSection {
@@ -101,13 +98,10 @@ const NAV_GROUPS: &[(&str, &[MenuSection])] = &[
     ("TOOLS", &[MenuSection::Apps, MenuSection::Clock, MenuSection::YtDl]),
 ];
 
-/// Rich data sent from the main thread to the Discord RPC worker.
+/// Sent to the Discord RPC thread; `None` clears your presence.
 struct RpcUpdate {
     app_id: String,
-    state: String,
-    details: String,
-    world_start: Option<u64>,
-    join_secret: Option<String>,
+    activity: Option<serde_json::Value>,
 }
 
 pub struct AppMonitor {
@@ -133,7 +127,6 @@ pub struct AppMonitor {
     last_joystick_send: Instant,
     last_joystick_pos: egui::Vec2,
 
-    last_discord_update: Instant,
 
     pub selected_section: MenuSection,
 
@@ -186,6 +179,13 @@ pub struct AppMonitor {
     vrchat_world_group_name: Option<String>,
     /// Unix timestamp (secs) of when we entered the current world (for RPC elapsed timer)
     vrchat_world_entered_at: Option<u64>,
+    vrchat_world_id: String,
+    vrchat_world_image: String,
+    /// (players, capacity) in your instance.
+    vrchat_instance_users: Option<(u32, u32)>,
+    /// Last presence sent to Discord, and when.
+    rpc_sent: Option<(crate::rich_presence::Presence, Instant)>,
+    rpc_show_private: bool,
 
     // VRCX-style presence (from the VRChat API — single source of truth)
     /// "active" (in game) | "online" (website) | "offline"
@@ -211,19 +211,14 @@ pub struct AppMonitor {
     pub vrchat_vrc_friends: Vec<crate::vrchat_api::VRChatFriend>,
     vrchat_vrc_cmd_sender: std::sync::mpsc::Sender<crate::vrchat_api::VRChatCommand>,
     vrchat_vrc_event_receiver: std::sync::mpsc::Receiver<crate::vrchat_api::VRChatEvent>,
-    vrchat_selected_friend: Option<usize>,
-    vrchat_friend_filter: String,
     /// Unified image cache: cache_key → TextureHandle (thumbnails + profile + avatar + badges)
     vrchat_image_cache: std::collections::HashMap<String, egui::TextureHandle>,
     /// Keys currently being fetched (to avoid duplicate requests)
     vrchat_image_pending: std::collections::HashSet<String>,
 
     // Detail view
-    vrchat_detail_user: Option<crate::vrchat_api::VRChatUserDetail>,
-    vrchat_detail_loading: bool,
-    vrchat_detail_tab: VRChatDetailTab,
-    vrchat_note_edit: String,
-    vrchat_action_status: String,
+    /// VRChat page: feed, friends, requests, profile dialog.
+    social: social::Social,
 
     // Spotify extended state
     library_tab: LibraryTab,
@@ -302,15 +297,6 @@ fn section_heading(text: &str) -> egui::RichText {
 thread_local! {
     static SWITCH_ANIM: std::cell::RefCell<std::collections::HashMap<egui::Id, f32>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    static VRC_STATUS_FILTER: std::cell::Cell<&'static str> = std::cell::Cell::new("");
-}
-
-fn vrc_status_filter() -> &'static str {
-    VRC_STATUS_FILTER.with(|c| c.get())
-}
-
-fn set_vrc_status_filter(v: &'static str) {
-    VRC_STATUS_FILTER.with(|c| c.set(v));
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -522,63 +508,31 @@ impl Default for AppMonitor {
         });
 
         thread::spawn(move || {
-            let mut app_id = "986747491649224704".to_string();
-            let mut ipc = crate::discord_ipc::DiscordIpc::new(&app_id);
-            let app_start_time = unix_timestamp_now();
-
-            // Initial activity — non-blocking; retries automatically if Discord
-            // isn't running yet.
-            let initial = serde_json::json!({
-                "state": "In the menus",
-                "details": "Chocola — VRChat OSC Toolkit",
-                "timestamps": { "start": app_start_time },
-                "assets": { "large_image": "app_logo", "large_text": "Chocola" },
-            });
-            if !ipc.set_activity(initial.clone()) {
-                // Asset key may not exist in the Discord app — retry without.
-                let mut bare = initial;
-                bare.as_object_mut().map(|a| a.remove("assets"));
-                let _ = ipc.set_activity(bare);
-            }
-
+            let mut app_id = String::new();
+            let mut ipc: Option<crate::discord_ipc::DiscordIpc> = None;
             while let Ok(upd) = rx_rpc_update.recv() {
-                if upd.app_id != app_id {
-                    app_id = upd.app_id.clone();
-                    ipc = crate::discord_ipc::DiscordIpc::new(&app_id);
+                let id = if upd.app_id.trim().is_empty() { "986747491649224704".to_string() } else { upd.app_id.trim().to_string() };
+                if ipc.is_none() || id != app_id {
+                    app_id = id;
+                    ipc = Some(crate::discord_ipc::DiscordIpc::new(&app_id));
                 }
-
-                let state_c   = upd.state.clone();
-                let details_c = upd.details.clone();
-                let ts        = upd.world_start.unwrap_or(app_start_time);
-                // Discord hard-limits every field to 128 chars; join secret via VRChat
-                // deep-link regularly exceeds this and causes the entire set_activity to
-                // fail silently. Send the raw location (≤128 chars) as secret instead.
-                let secret_c: Option<String> = upd.join_secret.map(|s| {
-                    let chars: String = s.chars().take(128).collect();
-                    chars
-                });
-
-                let mut activity = serde_json::json!({
-                    "state": state_c,
-                    "details": details_c,
-                    "instance": true,
-                    "timestamps": { "start": ts },
-                    "assets": { "large_image": "app_logo", "large_text": "Chocola — VRChat OSC" },
-                });
-                if let Some(ref s) = secret_c {
-                    activity["secrets"] = serde_json::json!({ "join": s });
+                let Some(ipc) = ipc.as_mut() else { continue };
+                let Some(activity) = upd.activity else {
+                    ipc.clear_activity();
+                    continue;
+                };
+                // Discord rejects the whole activity if an asset key doesn't
+                // exist in the app: retry with only image URLs, then bare.
+                if ipc.set_activity(activity.clone()) {
+                    continue;
                 }
-
-                let mut ok = ipc.set_activity(activity.clone());
-                if !ok {
-                    // Discord rejected the activity — the most common cause is an
-                    // asset key that doesn't exist in the Discord app. Retry once
-                    // without assets so presence still shows.
-                    println!("[DiscordRPC] Retrying without assets…");
-                    activity.as_object_mut().map(|a| a.remove("assets"));
-                    ok = ipc.set_activity(activity);
+                let urls_only = crate::rich_presence::without_asset_keys(activity);
+                if ipc.set_activity(urls_only.clone()) {
+                    continue;
                 }
-                if !ok {
+                let mut bare = urls_only;
+                bare.as_object_mut().map(|a| a.remove("assets"));
+                if !ipc.set_activity(bare) {
                     println!("[DiscordRPC] update not delivered (Discord closed?) — will retry");
                 }
             }
@@ -656,7 +610,6 @@ impl Default for AppMonitor {
             last_joystick_send: Instant::now(),
             last_joystick_pos: egui::Vec2::ZERO,
 
-            last_discord_update: Instant::now(),
 
             selected_section: MenuSection::Home,
 
@@ -707,6 +660,11 @@ impl Default for AppMonitor {
             vrchat_current_location: String::new(),
             vrchat_world_group_name: None,
             vrchat_world_entered_at: None,
+            vrchat_world_id: String::new(),
+            vrchat_world_image: String::new(),
+            vrchat_instance_users: None,
+            rpc_sent: None,
+            rpc_show_private: crate::rich_presence::load_show_private(),
 
             vrchat_user_state: String::new(),
             vrchat_status: String::new(),
@@ -726,16 +684,10 @@ impl Default for AppMonitor {
             vrchat_vrc_friends: Vec::new(),
             vrchat_vrc_cmd_sender: vrc_cmd_tx,
             vrchat_vrc_event_receiver: vrc_evt_rx,
-            vrchat_selected_friend: None,
-            vrchat_friend_filter: String::new(),
             vrchat_image_cache: std::collections::HashMap::new(),
             vrchat_image_pending: std::collections::HashSet::new(),
 
-            vrchat_detail_user: None,
-            vrchat_detail_loading: false,
-            vrchat_detail_tab: VRChatDetailTab::Info,
-            vrchat_note_edit: String::new(),
-            vrchat_action_status: String::new(),
+            social: social::Social::default(),
 
             library_tab: LibraryTab::Search,
             search_due: None,
@@ -776,47 +728,7 @@ impl eframe::App for AppMonitor {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Load fonts once
         if !self.fonts_loaded {
-            let mut fonts = egui::FontDefinitions::default();
-            let inter = crate::assets::read_asset(
-                "fonts/extras/ttf/Inter-Regular.ttf",
-                crate::assets::INTER_TTF,
-            );
-            fonts.font_data.insert(
-                "inter".to_owned(),
-                egui::FontData::from_owned(inter).into(),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "inter".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("inter".to_owned());
-            println!("✅ Inter font loaded.");
-
-            let nerd = crate::assets::read_asset(
-                "fonts/FiraCodeNerdFont-Regular.ttf",
-                crate::assets::NERD_TTF,
-            );
-            fonts.font_data.insert(
-                "nerd".to_owned(),
-                egui::FontData::from_owned(nerd).into(),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("nerd".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("nerd".to_owned());
-            println!("✅ Nerd Font (icons) loaded.");
-            ctx.set_fonts(fonts);
+            ctx.set_fonts(crate::fonts::egui_definitions());
             self.fonts_loaded = true;
         }
 
@@ -925,106 +837,37 @@ impl eframe::App for AppMonitor {
                     self.vrchat_vrc_login_status = format!("2FA error: {}", e);
                 }
                 VRChatEvent::FriendsUpdate(friends) => {
-                    if let Some(idx) = self.vrchat_selected_friend {
-                        if idx >= friends.len() { self.vrchat_selected_friend = None; }
-                    }
-                    // Queue image fetches for all friends not yet cached.
-                    // Prefer profilePicOverride (actual profile pic) over avatar thumbnail.
-                    let to_fetch: Vec<(String, String)> = friends.iter()
-                        .filter_map(|f| {
-                            let key = f.cache_key();
-                            let url = f.best_image_url().to_string();
-                            if !url.is_empty()
-                                && !self.vrchat_image_cache.contains_key(&key)
-                                && !self.vrchat_image_pending.contains(&key)
-                            {
-                                self.vrchat_image_pending.insert(key.clone());
-                                Some((url, key))
-                            } else { None }
-                        })
-                        .collect();
-                    if !to_fetch.is_empty() {
-                        let _ = self.vrchat_vrc_cmd_sender.send(
-                            crate::vrchat_api::VRChatCommand::FetchImages(to_fetch)
-                        );
-                    }
                     self.vrchat_vrc_friends = friends;
                 }
-                VRChatEvent::UserDetail(detail) => {
-                    self.vrchat_detail_loading = false;
-                    let mut to_fetch: Vec<(String, String)> = Vec::new();
-
-                    // Profile image (profilePicOverride > avatarThumbnail)
-                    let profile_key = format!("profile_{}", detail.id);
-                    let profile_url = detail.profile_image_url().to_string();
-                    if !profile_url.is_empty() && !self.vrchat_image_cache.contains_key(&profile_key) && !self.vrchat_image_pending.contains(&profile_key) {
-                        self.vrchat_image_pending.insert(profile_key.clone());
-                        to_fetch.push((profile_url, profile_key));
+                VRChatEvent::OfflineFriends(friends) => self.social.offline = friends,
+                VRChatEvent::Feed(entries) => self.social.push_feed(entries),
+                VRChatEvent::Worlds(worlds) => {
+                    for w in worlds {
+                        self.social.worlds.insert(w.id.clone(), w);
                     }
-
-                    // Current avatar full image
-                    let avatar_key = format!("avatar_img_{}", detail.id);
-                    if !detail.avatar_image_url.is_empty() && !self.vrchat_image_cache.contains_key(&avatar_key) && !self.vrchat_image_pending.contains(&avatar_key) {
-                        self.vrchat_image_pending.insert(avatar_key.clone());
-                        to_fetch.push((detail.avatar_image_url.clone(), avatar_key));
-                    }
-
-                    // Badge images
-                    for badge in &detail.badges {
-                        if badge.badge_image_url.is_empty() { continue; }
-                        let badge_key = format!("badge_{}", badge.badge_id);
-                        if !self.vrchat_image_cache.contains_key(&badge_key) && !self.vrchat_image_pending.contains(&badge_key) {
-                            self.vrchat_image_pending.insert(badge_key.clone());
-                            to_fetch.push((badge.badge_image_url.clone(), badge_key));
-                        }
-                    }
-
-                    if !to_fetch.is_empty() {
-                        let _ = self.vrchat_vrc_cmd_sender.send(
-                            crate::vrchat_api::VRChatCommand::FetchImages(to_fetch)
-                        );
-                    }
-
-                    self.vrchat_note_edit = detail.note.clone();
-                    self.vrchat_detail_user = Some(*detail);
                 }
+                VRChatEvent::Favorites(favs) => self.social.set_favorites(favs),
+                VRChatEvent::FriendRequests(reqs) => self.social.requests = reqs,
+                VRChatEvent::SearchResults(results) => self.search_results_arrived(results),
+                VRChatEvent::ActionResult(r) => self.social.set_toast(r),
+                VRChatEvent::UserDetail(detail) => self.profile_arrived(*detail),
                 VRChatEvent::ImageFetched { key, data } => {
-                    self.vrchat_image_pending.remove(&key);
+                    // Failed keys stay "pending" so a broken URL isn't retried every frame.
                     if let Ok((rgba, w, h)) = data {
-                        // Pixels arrive pre-decoded and pre-resized from the
-                        // worker thread — just upload the texture (fast).
-                        let ci = egui::ColorImage::from_rgba_unmultiplied(
-                            [w as usize, h as usize],
-                            &rgba,
-                        );
-                        let tex = ctx.load_texture(
-                            format!("vrc_{}", key),
-                            ci,
-                            egui::TextureOptions::LINEAR,
-                        );
+                        self.vrchat_image_pending.remove(&key);
+                        // Pixels arrive decoded and resized from the worker.
+                        let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                        let tex = ctx.load_texture(format!("vrc_{}", key), ci, egui::TextureOptions::LINEAR);
                         self.vrchat_image_cache.insert(key, tex);
                     }
                 }
-                VRChatEvent::AvatarCloneResult(result) => {
-                    self.vrchat_action_status = match result {
-                        Ok(id) => format!("Avatar cloned! New ID: {}", id),
-                        Err(e) => format!("Clone failed: {}", e),
-                    };
-                }
-                VRChatEvent::AvatarSelectResult(result) => {
-                    self.vrchat_action_status = match result {
-                        Ok(()) => "Avatar selected!".to_string(),
-                        Err(e) => format!("Select failed: {}", e),
-                    };
-                }
-                VRChatEvent::NoteUpdated => {
-                    self.vrchat_action_status = "Note saved.".to_string();
-                }
                 VRChatEvent::LocationUpdate {
                     world_name,
-                    world_id: _,
+                    world_id,
+                    world_image,
                     instance_id,
                     instance_type,
+                    instance_users,
                     group_name,
                     full_location,
                     user_state,
@@ -1034,67 +877,27 @@ impl eframe::App for AppMonitor {
                     last_platform,
                 } => {
                     // VRCX-style: the API is the single source of truth for presence.
-                    // No log parsing — /auth/user reports location, state, status, etc.
-                    let state_changed = self.vrchat_user_state != user_state
-                        || self.vrchat_status != status
-                        || self.vrchat_status_description != status_description;
                     self.vrchat_user_state = user_state;
                     self.vrchat_status = status;
                     self.vrchat_status_description = status_description;
                     self.vrchat_last_activity = last_activity;
                     self.vrchat_last_platform = last_platform;
-
-                    let new_world = if world_name.is_empty() {
-                        "Not in world".to_string()
-                    } else {
-                        world_name
-                    };
-
-                    if new_world != self.vrchat_world {
-                        self.vrchat_world_entered_at = if new_world != "Not in world" {
-                            Some(unix_timestamp_now())
-                        } else {
-                            None
-                        };
-                        self.vrchat_world = new_world;
-                        self.vrchat_instance_id = instance_id;
-                        self.vrchat_instance_type = instance_type;
-                        self.vrchat_current_location = full_location;
-                        self.vrchat_world_group_name = group_name;
-                        self.send_rpc_update();
-                        self.last_discord_update = Instant::now();
-                    } else {
-                        // Same world — refresh instance details + group name
-                        if !instance_id.is_empty() {
-                            self.vrchat_instance_id = instance_id;
-                        }
-                        if !instance_type.is_empty() {
-                            self.vrchat_instance_type = instance_type;
-                        }
-                        if !full_location.is_empty() {
-                            self.vrchat_current_location = full_location;
-                        }
-                        if group_name.is_some() && self.vrchat_world_group_name != group_name {
-                            self.vrchat_world_group_name = group_name;
-                            self.send_rpc_update();
-                            self.last_discord_update = Instant::now();
-                        }
-                        // Online/offline/status changed without a world change —
-                        // push an RPC update immediately (VRCX-style freshness).
-                        if state_changed {
-
-                            self.last_discord_update = Instant::now();
-                        }
+                    let new_world = if world_name.is_empty() { "Not in world".to_string() } else { world_name };
+                    if full_location != self.vrchat_current_location {
+                        self.vrchat_world_entered_at = (new_world != "Not in world").then(unix_timestamp_now);
                     }
+                    self.vrchat_world = new_world;
+                    self.vrchat_world_id = world_id;
+                    self.vrchat_world_image = world_image;
+                    self.vrchat_instance_id = instance_id;
+                    self.vrchat_instance_type = instance_type;
+                    self.vrchat_instance_users = instance_users;
+                    self.vrchat_current_location = full_location;
+                    self.vrchat_world_group_name = group_name;
                 }
             }
         }
-
-        let now = Instant::now();
-        if now.duration_since(self.last_discord_update) >= Duration::from_secs(15) {
-            self.send_rpc_update();
-            self.last_discord_update = now;
-        }
+        self.tick_rich_presence();
 
         if let Some(receiver) = &self.spotify_update_receiver {
             if let Ok(new_now_playing) = receiver.try_recv() {
@@ -1802,680 +1605,7 @@ impl eframe::App for AppMonitor {
                         }
                     }
 
-                    // ── VRChat ───────────────────────────────────────────────
-                    MenuSection::VRChat => {
-
-                        ui.horizontal(|ui| {
-                            // Back button when viewing detail
-                            if self.vrchat_detail_user.is_some() || self.vrchat_detail_loading {
-                                if ui.small_button("← Back").clicked() {
-                                    self.vrchat_detail_user = None;
-                                    self.vrchat_detail_loading = false;
-                                    self.vrchat_action_status.clear();
-                                }
-                                ui.add_space(6.0);
-                            }
-                            ui.label(section_heading(MenuSection::VRChat.title()));
-                            ui.add_space(2.0);
-                            ui.label(label_dim("Status, friends and world presence."));
-                            if self.vrchat_vrc_logged_in {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Logout").clicked() {
-                                        let _ = self.vrchat_vrc_cmd_sender.send(crate::vrchat_api::VRChatCommand::Logout);
-                                        self.vrchat_vrc_logged_in = false;
-                                        self.vrchat_vrc_needs_2fa = false;
-                                        self.vrchat_vrc_friends.clear();
-                                        self.vrchat_vrc_display_name.clear();
-                                        self.vrchat_vrc_login_status.clear();
-                                        self.vrchat_selected_friend = None;
-                                        self.vrchat_image_cache.clear();
-                                        self.vrchat_image_pending.clear();
-                                        self.vrchat_detail_user = None;
-                                    }
-                                    if ui.small_button("󰑓 Refresh").clicked() {
-                                        let _ = self.vrchat_vrc_cmd_sender.send(crate::vrchat_api::VRChatCommand::RefreshFriends);
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!("  {}", self.vrchat_vrc_display_name))
-                                            .size(13.0)
-                                            .color(t().accent_light),
-                                    );
-                                });
-                            }
-                        });
-                        ui.add_space(8.0);
-
-                        if !self.vrchat_vrc_logged_in && !self.vrchat_vrc_needs_2fa {
-                            // ── Login form ─────────────────────────────────────
-                            card_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("VRCHAT LOGIN").size(10.0).color(t().text_muted));
-                                ui.add_space(8.0);
-                                egui::Grid::new("vrc_login_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                                    ui.label(label_dim("Username"));
-                                    ui.add(egui::TextEdit::singleline(&mut self.vrchat_vrc_username).hint_text("username or email").desired_width(240.0));
-                                    ui.end_row();
-                                    ui.label(label_dim("Password"));
-                                    ui.add(egui::TextEdit::singleline(&mut self.vrchat_vrc_password).password(true).hint_text("password").desired_width(240.0));
-                                    ui.end_row();
-                                });
-                                ui.add_space(8.0);
-                                if ui.button("  Login to VRChat").clicked() {
-                                    self.vrchat_vrc_login_status = "Logging in…".to_string();
-                                    let _ = self.vrchat_vrc_cmd_sender.send(crate::vrchat_api::VRChatCommand::Login {
-                                        username: self.vrchat_vrc_username.clone(),
-                                        password: self.vrchat_vrc_password.clone(),
-                                    });
-                                }
-                                if !self.vrchat_vrc_login_status.is_empty() {
-                                    ui.add_space(6.0);
-                                    ui.label(label_dim(&self.vrchat_vrc_login_status));
-                                }
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new("Your password is never stored — only the VRChat session cookie is saved so you stay logged in (like VRCX).").size(11.0).color(t().text_muted));
-                            });
-
-                        } else if self.vrchat_vrc_needs_2fa {
-                            // ── 2FA form ───────────────────────────────────────
-                            card_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("TWO-FACTOR AUTHENTICATION").size(10.0).color(t().text_muted));
-                                ui.add_space(8.0);
-                                let hint = if self.vrchat_vrc_2fa_method == "emailOtp" { "Enter the code sent to your email:" } else { "Enter your authenticator app code:" };
-                                ui.label(label_dim(hint));
-                                ui.add_space(4.0);
-                                let resp = ui.add(egui::TextEdit::singleline(&mut self.vrchat_vrc_2fa_code).hint_text("6-digit code").desired_width(150.0));
-                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("Verify").clicked() || enter {
-                                        self.vrchat_vrc_login_status = "Verifying…".to_string();
-                                        let _ = self.vrchat_vrc_cmd_sender.send(crate::vrchat_api::VRChatCommand::Verify2FA {
-                                            code: self.vrchat_vrc_2fa_code.clone(),
-                                            method: self.vrchat_vrc_2fa_method.clone(),
-                                        });
-                                    }
-                                    if ui.small_button("← Back").clicked() {
-                                        self.vrchat_vrc_needs_2fa = false;
-                                        self.vrchat_vrc_login_status.clear();
-                                        self.vrchat_vrc_2fa_code.clear();
-                                        self.vrchat_vrc_2fa_method.clear();
-                                    }
-                                });
-                                if !self.vrchat_vrc_login_status.is_empty() {
-                                    ui.add_space(6.0);
-                                    ui.label(label_dim(&self.vrchat_vrc_login_status));
-                                }
-                            });
-
-                        } else if self.vrchat_detail_loading {
-                            // ── Loading spinner ────────────────────────────────
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(60.0);
-                                ui.spinner();
-                                ui.add_space(8.0);
-                                ui.label(label_dim("Loading profile…"));
-                            });
-
-                        } else if let Some(detail) = self.vrchat_detail_user.clone() {
-                            // ── DETAIL VIEW ────────────────────────────────────
-                            egui::ScrollArea::vertical().id_source("vrc_detail").show(ui, |ui| {
-                                // ── Profile header card ─────────────────────────
-                                card_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let sc = status_color_for(&detail.status);
-                                        let img_size = egui::vec2(96.0, 96.0);
-                                        let profile_key = format!("profile_{}", detail.id);
-                                        if let Some(tex) = self.vrchat_image_cache.get(&profile_key) {
-                                            ui.image(egui::load::SizedTexture::new(tex.id(), img_size));
-                                        } else {
-                                            let (rect, _) = ui.allocate_exact_size(img_size, egui::Sense::hover());
-                                            ui.painter().rect_filled(rect, egui::Rounding::same(10.0), t().chrome);
-                                            let ch = detail.display_name.chars().next().unwrap_or('?').to_string();
-                                            ui.painter().text(
-                                                rect.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                ch,
-                                                egui::FontId::proportional(40.0),
-                                                t().text_muted,
-                                            );
-                                        }
-
-                                        // Name + status chip (right)
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&detail.display_name)
-                                                    .size(19.0)
-                                                    .strong()
-                                                    .color(t().text),
-                                            );
-                                            ui.add_space(3.0);
-                                            ui.horizontal(|ui| {
-                                                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                                ui.painter().circle_filled(rect.center(), 4.0, sc);
-                                                ui.label(label_dim(&detail.status));
-                                            });
-                                        });
-
-                                    });
-
-                                ui.add_space(10.0);
-
-                                // ── Info / stats card ─────────────────────────
-
-                                card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    for (tab, label) in [
-                                        (VRChatDetailTab::Info, "  Info"),
-                                        (VRChatDetailTab::Avatars, "  Avatars"),
-                                    ] {
-                                        let selected = self.vrchat_detail_tab == tab;
-                                        if ui.add(
-                                            egui::Button::new(label).fill(if selected {
-                                                theme.accent_dim
-                                            } else {
-                                                egui::Color32::TRANSPARENT
-                                            })
-                                        )
-                                        .clicked()
-                                        {
-                                            self.vrchat_detail_tab = tab;
-                                        }
-                                    }
-                                });
-
-                                // ── Info card ──────────────────────────────
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("USER INFO"));
-                                    ui.add_space(6.0);
-                                    egui::Grid::new("vrc_detail_grid")
-                                        .num_columns(2)
-                                        .spacing([12.0, 5.0])
-                                        .show(ui, |ui| {
-                                            stat_row(ui, "Status", &detail.status_description);
-                                            stat_row(
-                                                ui,
-                                                "Location",
-                                                &detail.location_display(),
-                                            );
-                                            stat_row(ui, "Instance", detail.instance_type());
-                                            stat_row(ui, "Trust rank", detail.trust_rank());
-                                            stat_row(ui, "Platform", &detail.last_platform);
-                                            stat_row(ui, "User ID", &detail.id);
-                                        });
-                                    ui.add_space(8.0);
-                                    if !detail.bio.is_empty() {
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            egui::RichText::new("BIO")
-                                                .size(10.0)
-                                                .color(t().text_muted),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(label_dim(&detail.bio));
-                                    }
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .button("󰑔  Send Message")
-                                            .clicked()
-                                        {
-                                            let _ = self
-                                                .vrchat_vrc_cmd_sender
-                                                .send(crate::vrchat_api::VRChatCommand::FetchUserDetail { user_id: detail.id.clone() });
-                                        }
-                                        if ui.button("󰌷  Open Profile").clicked() {
-                                            let _ = open::that(format!(
-                                                "https://vrchat.com/home/user/{}",
-                                                detail.id
-                                            ));
-                                        }
-                                    });
-                                });
-                                });
-                            });
-                        });
-                        } else {
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-                            // ── LIST VIEW (VRCX-style) ─────────────────────────
-                            let filter_lc = self.vrchat_friend_filter.to_lowercase();
-                            let status_filter = vrc_status_filter();
-                            let mut n_join = 0usize;
-                            let mut n_active = 0usize;
-                            let mut n_ask = 0usize;
-                            let mut n_busy = 0usize;
-                            for f in &self.vrchat_vrc_friends {
-                                match f.status.as_str() {
-                                    "join me" => n_join += 1,
-                                    "active" => n_active += 1,
-                                    "ask me" => n_ask += 1,
-                                    "busy" => n_busy += 1,
-                                    _ => {}
-                                }
-                            }
-                            let online_count = self.vrchat_vrc_friends.len();
-
-                            ui.horizontal_wrapped(|ui| {
-                                for (key, label, n) in [
-                                    ("", "All", online_count),
-                                    ("join me", "Join Me", n_join),
-                                    ("active", "Active", n_active),
-                                    ("ask me", "Ask Me", n_ask),
-                                    ("busy", "Busy", n_busy),
-                                ] {
-                                    if chip(ui, &format!("{label}  {n}"), status_filter == key).clicked() {
-                                        set_vrc_status_filter(key);
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.vrchat_friend_filter)
-                                    .hint_text("Search name, status, or world…")
-                                    .desired_width(ui.available_width()),
-                            );
-                            ui.add_space(8.0);
-
-                            let mut sorted: Vec<usize> = (0..self.vrchat_vrc_friends.len())
-                                .filter(|&i| {
-                                    let f = &self.vrchat_vrc_friends[i];
-                                    let status_ok = status_filter.is_empty() || f.status == status_filter;
-                                    let loc = f.location_display();
-                                    let text_ok = filter_lc.is_empty()
-                                        || f.display_name.to_lowercase().contains(&filter_lc)
-                                        || f.status_description.to_lowercase().contains(&filter_lc)
-                                        || loc.to_lowercase().contains(&filter_lc);
-                                    status_ok && text_ok
-                                })
-                                .collect();
-                            sorted.sort_by(|&a, &b| {
-                                let fa = &self.vrchat_vrc_friends[a];
-                                let fb = &self.vrchat_vrc_friends[b];
-                                fa.status_priority().cmp(&fb.status_priority()).then_with(|| {
-                                    fa.display_name.to_lowercase().cmp(&fb.display_name.to_lowercase())
-                                })
-                            });
-
-                            let missing: Vec<(String, String)> = self
-                                .vrchat_vrc_friends
-                                .iter()
-                                .filter_map(|f| {
-                                    let key = f.cache_key();
-                                    let url = f.best_image_url().to_string();
-                                    if url.is_empty()
-                                        || self.vrchat_image_cache.contains_key(&key)
-                                        || self.vrchat_image_pending.contains(&key)
-                                    {
-                                        None
-                                    } else {
-                                        Some((url, key))
-                                    }
-                                })
-                                .take(12)
-                                .collect();
-                            if !missing.is_empty() {
-                                for (_, key) in &missing {
-                                    self.vrchat_image_pending.insert(key.clone());
-                                }
-                                let _ = self.vrchat_vrc_cmd_sender.send(
-                                    crate::vrchat_api::VRChatCommand::FetchImages(missing),
-                                );
-                            }
-
-                            egui::ScrollArea::vertical()
-                                .id_source("vrc_list")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let mut last_group = "";
-                                    for &orig_idx in &sorted {
-                                        let friend = &self.vrchat_vrc_friends[orig_idx];
-                                        let group = match friend.status.as_str() {
-                                            "join me" => "Join Me",
-                                            "active" => "Active",
-                                            "ask me" => "Ask Me",
-                                            "busy" => "Busy",
-                                            _ => "Other",
-                                        };
-                                        if group != last_group {
-                                            ui.add_space(8.0);
-                                            ui.label(overline(group));
-                                            ui.add_space(4.0);
-                                            last_group = group;
-                                        }
-                                        let status_color = status_color_for(&friend.status);
-                                        let cache_key = friend.cache_key();
-                                        let friend_id = friend.id.clone();
-                                        let friend_name = friend.display_name.clone();
-                                        let friend_status_desc = friend.status_description.clone();
-                                        let friend_location = friend.location_display();
-                                        let friend_initial = friend.initial();
-                                        let can_join = friend.can_join();
-                                        let join_url = friend.join_url();
-                                        let sub = if !friend_status_desc.is_empty() {
-                                            friend_status_desc.clone()
-                                        } else {
-                                            friend_location.clone()
-                                        };
-
-                                        let trust = friend.trust_rank();
-                                        let platform = friend.platform_display();
-                                        let instance = friend.instance_type();
-                                        let vrc_plus = friend.tags.iter().any(|s| s == "system_supporter");
-                                        let mut joined = false;
-                                        let row = egui::Frame::none()
-                                            .fill(t().card)
-                                            .rounding(egui::Rounding::same(12.0))
-                                            .stroke(egui::Stroke::new(1.0, t().border))
-                                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    let (thumb, _) = ui.allocate_exact_size(
-                                                        egui::vec2(44.0, 44.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    ui.painter().circle_stroke(
-                                                        thumb.center(),
-                                                        23.0,
-                                                        egui::Stroke::new(2.0, status_color),
-                                                    );
-                                                    let photo = thumb.shrink(3.0);
-                                                    if let Some(tex) = self.vrchat_image_cache.get(&cache_key) {
-                                                        egui::Image::new(tex)
-                                                            .rounding(egui::Rounding::same(20.0))
-                                                            .paint_at(ui, photo);
-                                                    } else {
-                                                        ui.painter().circle_filled(
-                                                            photo.center(),
-                                                            18.0,
-                                                            t().chrome,
-                                                        );
-                                                        ui.painter().text(
-                                                            photo.center(),
-                                                            egui::Align2::CENTER_CENTER,
-                                                            &friend_initial,
-                                                            egui::FontId::proportional(16.0),
-                                                            t().text_dim,
-                                                        );
-                                                    }
-                                                    ui.add_space(10.0);
-                                                    let mid_w = (ui.available_width() - if can_join { 78.0 } else { 0.0 }).max(80.0);
-                                                    ui.allocate_ui_with_layout(
-                                                        egui::vec2(mid_w, 44.0),
-                                                        egui::Layout::top_down(egui::Align::LEFT),
-                                                        |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(&friend_name)
-                                                                        .size(14.0)
-                                                                        .strong()
-                                                                        .color(t().text),
-                                                                );
-                                                                ui.label(
-                                                                    egui::RichText::new(trust)
-                                                                        .size(11.0)
-                                                                        .color(trust_rank_color(trust)),
-                                                                );
-                                                                ui.label(
-                                                                    egui::RichText::new(platform)
-                                                                        .size(11.0)
-                                                                        .color(t().text_muted),
-                                                                );
-                                                                if vrc_plus {
-                                                                    ui.label(
-                                                                        egui::RichText::new("VRC+")
-                                                                            .size(11.0)
-                                                                            .color(t().accent_light),
-                                                                    );
-                                                                }
-                                                                if can_join {
-                                                                    ui.label(
-                                                                        egui::RichText::new(instance)
-                                                                            .size(11.0)
-                                                                            .color(t().text_muted),
-                                                                    );
-                                                                }
-                                                            });
-                                                            let line = if !friend_status_desc.is_empty() && friend_location != "Offline" {
-                                                                format!("{sub}  ·  {friend_location}")
-                                                            } else {
-                                                                sub.clone()
-                                                            };
-                                                            ui.label(
-                                                                egui::RichText::new(line)
-                                                                    .size(12.0)
-                                                                    .color(t().text_dim),
-                                                            );
-                                                        },
-                                                    );
-                                                    if can_join {
-                                                        if ui.button("Join").clicked() {
-                                                            joined = true;
-                                                            let _ = open::that(&join_url);
-                                                        }
-                                                    }
-                                                });
-                                            });
-                                        if !joined
-                                            && row.response.interact(egui::Sense::click()).clicked()
-                                            && !friend_id.is_empty()
-                                        {
-                                            self.vrchat_detail_loading = true;
-                                            self.vrchat_detail_user = None;
-                                            self.vrchat_action_status.clear();
-                                            let _ = self.vrchat_vrc_cmd_sender.send(
-                                                crate::vrchat_api::VRChatCommand::FetchUserDetail {
-                                                    user_id: friend_id,
-                                                },
-                                            );
-                                        }
-                                        ui.add_space(4.0);
-                                    }
-                                    if sorted.is_empty() {
-                                        ui.add_space(28.0);
-                                        ui.label(label_dim(if self.vrchat_vrc_friends.is_empty() {
-                                            "No friends online right now."
-                                        } else {
-                                            "No friends match that filter."
-                                        }));
-                                    }
-                                });
-                        }
-                    }
-
+                    MenuSection::VRChat => self.vrchat_page(ui),
 
                     // ── YtDl ──────────────────────────────────────────────────
                     MenuSection::YtDl => {
@@ -2823,64 +1953,60 @@ impl AppMonitor {
         send_message_to_chat(&msg);
     }
 
-    /// Build and push a Discord RPC activity update (VRCX-style).
-    /// Call whenever presence changes, and also on the 15 s heartbeat.
-    fn send_rpc_update(&self) {
-        let in_world = !self.vrchat_world.is_empty() && self.vrchat_world != "Not in world";
-        // VRChat API: `status == "active"` = in game (VRCX treats this as the
-        // in-game signal). `state` is only "online"/"offline".
-        let in_game = self.vrchat_status == "active";
-
-        // Discord: `details` = top/primary line, `state` = bottom/secondary line.
-        // Show world name prominently; instance type below it.
-        let details = if in_world {
-            // Truncate by char boundary (safe for multibyte names), max 128 chars
-            let w = &self.vrchat_world;
-            let truncated: String = w.chars().take(128).collect();
-            truncated
-        } else if in_game {
-            "In VRChat".to_string()
-        } else {
-            "Chocola — VRChat OSC Toolkit".to_string()
-        };
-
-        let state = if in_world {
-            let itype = if self.vrchat_instance_type.is_empty() { "Public" } else { &self.vrchat_instance_type };
-            match &self.vrchat_world_group_name {
-                Some(grp) if !grp.is_empty() => {
-                    // "Group Instance · VRC Fan Club" — truncate to fit 128-char limit
-                    let candidate = format!("{} Instance · {}", itype, grp);
-                    let truncated: String = candidate.chars().take(128).collect();
-                    truncated
-                }
-                _ => format!("{} Instance", itype),
-            }
-        } else if in_game {
-            // In game but not in a world (loading / menus)
-            "Loading…".to_string()
-        } else if self.vrchat_user_state == "online" {
-            // Logged in on the website
-            "On the VRChat website".to_string()
-        } else {
-            "In the menus".to_string()
-        };
-
-        // Join secret: send raw location string (fits in 128-char Discord limit).
-        // Full vrchat:// URLs blow the limit → whole set_activity fails silently.
-        let join_secret = if in_world && !self.vrchat_current_location.is_empty() {
-            let loc: String = self.vrchat_current_location.chars().take(128).collect();
-            Some(loc)
-        } else {
-            None
-        };
-
-        let _ = self.rpc_update_sender.send(RpcUpdate {
-            app_id:      self.discord_app_id_input.clone(),
-            state,
-            details,
-            world_start: self.vrchat_world_entered_at,
-            join_secret,
+    /// What Discord should show right now (see `rich_presence`).
+    fn presence(&self) -> crate::rich_presence::Presence {
+        use crate::rich_presence::{Music, Presence, World};
+        let in_world = !self.vrchat_world_id.is_empty();
+        let in_game = in_world
+            || self.vrchat_status == "active" && self.vrchat_user_state != "offline"
+            || matches!(self.vrchat_current_location.as_str(), "private" | "traveling");
+        let music = self.now_playing().map(|n| Music {
+            title: n.track.title,
+            artist: n.track.artist,
+            album: n.album,
+            art_url: n.art.and_then(|(_, src)| match src {
+                crate::player::CoverSrc::Url(u) if u.starts_with("https://") => Some(u),
+                _ => None,
+            }),
+            playing: n.track.playing,
+            position_s: n.track.position_s,
+            duration_s: n.track.duration_s,
         });
+        Presence {
+            in_game,
+            world: (in_world || self.vrchat_current_location == "private").then(|| World {
+                id: self.vrchat_world_id.clone(),
+                name: if in_world { self.vrchat_world.clone() } else { String::new() },
+                image: self.vrchat_world_image.clone(),
+                instance_type: if in_world { self.vrchat_instance_type.clone() } else { "Invite".into() },
+                group: self.vrchat_world_group_name.clone(),
+                users: self.vrchat_instance_users,
+            }),
+            since: self.vrchat_world_entered_at,
+            music,
+            show_private: self.rpc_show_private,
+        }
+    }
+
+    /// Push presence to Discord when what it shows changes (at most every
+    /// 5 s — Discord rate-limits) and every 15 s to keep timestamps exact.
+    fn tick_rich_presence(&mut self) {
+        let p = self.presence();
+        let due = match &self.rpc_sent {
+            None => true,
+            Some((last, at)) => {
+                let since = at.elapsed();
+                since >= Duration::from_secs(15) || (!last.same_shape(&p) && since >= Duration::from_secs(5))
+            }
+        };
+        if !due {
+            return;
+        }
+        let _ = self.rpc_update_sender.send(RpcUpdate {
+            app_id: self.discord_app_id_input.clone(),
+            activity: p.activity(unix_timestamp_now()),
+        });
+        self.rpc_sent = Some((p, Instant::now()));
     }
 }
 
@@ -2922,12 +2048,6 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: impl AsRef<str>) {
         );
     });
     ui.add_space(2.0);
-}
-
-fn stat_row(ui: &mut egui::Ui, label: &str, value: impl AsRef<str>) {
-    ui.label(egui::RichText::new(label).size(12.0).color(t().text_dim));
-    ui.label(egui::RichText::new(value.as_ref()).size(12.0).color(t().text));
-    ui.end_row();
 }
 
 // ── Chatbox page ──────────────────────────────────────────────────────────────
@@ -3399,6 +2519,15 @@ impl AppMonitor {
                     {
                         crate::secrets::set(crate::secrets::DISCORD_APP_ID, &self.discord_app_id_input);
                     }
+                    ui.add_space(10.0);
+                    if switch(ui, &mut self.rpc_show_private, "Show the world in invite-only instances").changed() {
+                        crate::rich_presence::save_show_private(self.rpc_show_private);
+                    }
+                    ui.label(
+                        egui::RichText::new("Off: Discord shows \"In a private world\" there. Your music and other worlds always show.")
+                            .size(11.0)
+                            .color(t().text_muted),
+                    );
                     ui.add_space(12.0);
                     ui.label(overline("SHOWING NOW"));
                     ui.add_space(6.0);

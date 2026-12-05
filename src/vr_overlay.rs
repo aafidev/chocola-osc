@@ -37,23 +37,12 @@ const RAIL_W: f32 = 220.0;
 const DASH_W: u32 = 560;
 const DASH_H: u32 = 440;
 
-static FONT_DATA: Lazy<Vec<u8>> = Lazy::new(|| {
-    crate::assets::read_asset(
-        "fonts/extras/ttf/Inter-Regular.ttf",
-        crate::assets::INTER_TTF,
-    )
-});
-
-static FONT: Lazy<FontRef<'static>> = Lazy::new(|| {
-    FontRef::try_from_slice(FONT_DATA.as_slice()).expect("Failed to load font")
-});
-
-/// Icon fallback: Inter has no Nerd Font glyphs, so missing chars use this.
-static NERD_DATA: Lazy<Vec<u8>> = Lazy::new(|| {
-    crate::assets::read_asset("fonts/FiraCodeNerdFont-Regular.ttf", crate::assets::NERD_TTF)
-});
-static NERD: Lazy<FontRef<'static>> = Lazy::new(|| {
-    FontRef::try_from_slice(NERD_DATA.as_slice()).expect("Failed to load icon font")
+/// The shared fallback chain (Inter, Nerd icons, system CJK/symbol fonts).
+static FONTS: Lazy<Vec<FontRef<'static>>> = Lazy::new(|| {
+    crate::fonts::CHAIN
+        .iter()
+        .filter_map(|f| FontRef::try_from_slice_and_index(f.data, f.index).ok())
+        .collect()
 });
 
 static ICON: Lazy<RgbaImage> = Lazy::new(load_icon);
@@ -722,7 +711,7 @@ struct Canvas {
 }
 
 fn font_for(c: char) -> &'static FontRef<'static> {
-    if FONT.glyph_id(c).0 != 0 { &FONT } else { &NERD }
+    FONTS.iter().find(|f| f.glyph_id(c).0 != 0).unwrap_or(&FONTS[0])
 }
 
 fn text_width(size: f32, s: &str) -> f32 {
