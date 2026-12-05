@@ -5,6 +5,7 @@ mod rspotify;
 mod ytdl;
 mod weather;
 mod media;
+mod track_info;
 mod fonts;
 mod rich_presence;
 mod player;

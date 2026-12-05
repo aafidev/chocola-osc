@@ -32,8 +32,10 @@ pub struct Music {
     pub title: String,
     pub artist: String,
     pub album: String,
-    /// Public cover URL (Spotify); other apps only provide raw bytes.
+    /// Public cover URL (Spotify, or looked up for YouTube/SoundCloud/…).
     pub art_url: Option<String>,
+    /// ("YouTube", url): adds a "Listen on YouTube" button.
+    pub link: Option<(String, String)>,
     pub playing: bool,
     pub position_s: f64,
     pub duration_s: f64,
@@ -148,10 +150,19 @@ impl Presence {
             }
             if w.id.starts_with("wrld_") {
                 a["buttons"] = json!([{ "label": "View world", "url": format!("https://vrchat.com/home/world/{}", w.id) }]);
+                if let Some(b) = music.and_then(listen_button) {
+                    a["buttons"].as_array_mut().unwrap().push(b);
+                }
             }
         }
         a
     }
+}
+
+/// "Listen on YouTube" (Discord allows two buttons, labels ≤ 32 chars).
+fn listen_button(m: &Music) -> Option<Value> {
+    let (service, url) = m.link.as_ref().filter(|(_, u)| u.starts_with("https://") && u.len() <= 512)?;
+    Some(json!({ "label": format!("Listen on {service}").chars().take(32).collect::<String>(), "url": url }))
 }
 
 fn listening(m: &Music, now: u64) -> Value {
@@ -164,6 +175,9 @@ fn listening(m: &Music, now: u64) -> Value {
             "large_text": field(if m.album.is_empty() { &m.title } else { &m.album }),
         },
     });
+    if let Some(b) = listen_button(m) {
+        a["buttons"] = json!([b]);
+    }
     if m.duration_s > 0.0 {
         let start = now.saturating_sub(m.position_s.max(0.0) as u64);
         a["timestamps"] = json!({ "start": start, "end": start + m.duration_s as u64 });
@@ -218,6 +232,7 @@ mod tests {
             artist: "osquinn".into(),
             album: "single".into(),
             art_url: Some("https://i.scdn.co/image/x".into()),
+            link: None,
             playing,
             position_s: 30.0,
             duration_s: 134.0,
@@ -275,5 +290,18 @@ mod tests {
         assert!(a.same_shape(&b));
         b.music.as_mut().unwrap().playing = false;
         assert!(!a.same_shape(&b));
+    }
+
+    #[test]
+    fn youtube_songs_get_their_cover_and_a_listen_button() {
+        let mut m = song(true);
+        m.art_url = Some("https://i.ytimg.com/vi/abc/hqdefault.jpg".into());
+        m.link = Some(("YouTube".into(), "https://www.youtube.com/watch?v=abc".into()));
+        let a = Presence { music: Some(m.clone()), ..Default::default() }.activity(0).unwrap();
+        assert_eq!(a["assets"]["large_image"], "https://i.ytimg.com/vi/abc/hqdefault.jpg");
+        assert_eq!(a["buttons"][0]["label"], "Listen on YouTube");
+        let a = Presence { in_game: true, world: Some(world("Public")), music: Some(m), ..Default::default() }.activity(0).unwrap();
+        assert_eq!(a["buttons"].as_array().unwrap().len(), 2);
+        assert_eq!(a["assets"]["small_image"], "https://i.ytimg.com/vi/abc/hqdefault.jpg");
     }
 }

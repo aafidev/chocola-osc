@@ -614,6 +614,7 @@ impl Default for AppMonitor {
             selected_section: match std::env::var("CHOCOLA_PAGE").as_deref() {
                 Ok("vrchat") => MenuSection::VRChat,
                 Ok("playspace") => MenuSection::Playspace,
+                Ok("music") => MenuSection::Music,
                 _ => MenuSection::Home,
             },
 
@@ -1890,23 +1891,50 @@ impl AppMonitor {
                 app: "Spotify".into(),
                 uri: np.track_uri.clone(),
                 art: np.album_art_url.clone().map(|u| (format!("np:{u}"), CoverSrc::Url(u))),
+                art_url: np.album_art_url.clone().filter(|u| u.starts_with("https://")),
+                link: np
+                    .track_uri
+                    .as_deref()
+                    .and_then(|u| u.strip_prefix("spotify:track:"))
+                    .map(|id| ("Spotify".to_string(), format!("https://open.spotify.com/track/{id}"))),
             }
         });
-        let session = self.media_info.as_ref().filter(|m| !m.title.is_empty()).map(|m| NowPlaying {
-            track: crate::chatbox::Track {
-                title: m.title.clone(),
-                artist: m.artist.clone(),
-                position_s: advance(m.position_secs, m.duration_secs, m.is_playing, self.media_polled_at),
-                duration_s: m.duration_secs,
-                playing: m.is_playing,
-            },
-            album: m.album.clone(),
-            source: Source::Session,
-            app: m.app_name(),
-            uri: None,
-            art: m.thumbnail.clone().map(|b| {
-                (format!("np:{}\u{1}{}\u{1}{}\u{1}{}", m.source_app, m.title, m.artist, b.len()), CoverSrc::Bytes(b))
-            }),
+        let session = self.media_info.as_ref().filter(|m| !m.title.is_empty()).map(|m| {
+            let app = m.app_name();
+            // The real length / public cover / link, looked up once per song.
+            let found = crate::track_info::get(&app, &m.title, &m.artist, if m.timeline_ok { m.duration_secs } else { 0.0 });
+            let looked_up = found.as_ref().map_or(0.0, |f| f.duration_s);
+            let dur = if !m.timeline_ok {
+                looked_up
+            } else if crate::track_info::is_browser(&app) && looked_up > 0.0 && (looked_up - m.duration_secs).abs() > 3.0 {
+                // Browsers sometimes keep the previous video's length.
+                looked_up
+            } else {
+                m.duration_secs
+            };
+            NowPlaying {
+                track: crate::chatbox::Track {
+                    title: m.title.clone(),
+                    artist: m.artist.clone(),
+                    position_s: advance(m.position_secs, dur, m.is_playing, self.media_polled_at),
+                    duration_s: dur,
+                    playing: m.is_playing,
+                },
+                album: m.album.clone(),
+                source: Source::Session,
+                app,
+                uri: None,
+                art: match (&m.thumbnail, found.as_ref().and_then(|f| f.art_url.clone())) {
+                    (Some(b), _) => Some((
+                        format!("np:{}\u{1}{}\u{1}{}\u{1}{}", m.source_app, m.title, m.artist, b.len()),
+                        CoverSrc::Bytes(b.clone()),
+                    )),
+                    (None, Some(u)) => Some((format!("np:{u}"), CoverSrc::Url(u))),
+                    (None, None) => None,
+                },
+                art_url: found.as_ref().and_then(|f| f.art_url.clone()),
+                link: found.as_ref().and_then(|f| f.page_url.clone().map(|u| (f.service.to_string(), u))),
+            }
         });
         crate::player::pick(spotify, session)
     }
@@ -1968,10 +1996,8 @@ impl AppMonitor {
             title: n.track.title,
             artist: n.track.artist,
             album: n.album,
-            art_url: n.art.and_then(|(_, src)| match src {
-                crate::player::CoverSrc::Url(u) if u.starts_with("https://") => Some(u),
-                _ => None,
-            }),
+            art_url: n.art_url,
+            link: n.link,
             playing: n.track.playing,
             position_s: n.track.position_s,
             duration_s: n.track.duration_s,
@@ -2972,31 +2998,40 @@ impl AppMonitor {
         if np.as_ref().map_or(false, |n| n.track.playing) || self.seek_drag.is_some() {
             ui.ctx().request_repaint(); // visualizer + progress
         }
-        if ui.available_width() >= 620.0 {
-            let h = ui.available_height();
-            ui.horizontal_top(|ui| {
-                let left_w = (ui.available_width() * 0.44).clamp(290.0, 400.0);
-                ui.allocate_ui_with_layout(egui::vec2(left_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().id_source("player_col").auto_shrink([false, false]).show(ui, |ui| {
-                        // Shrink the cover on short windows so the controls
-                        // and visualizer stay in view.
-                        self.player_card(ui, &np, (h - 330.0).clamp(140.0, 280.0));
-                        ui.add_space(12.0);
-                        self.chatbox_card(ui, &np);
+        let w = ui.available_width();
+        if w >= 640.0 {
+            // Player across the top (never scrolls); library below, with the
+            // chatbox in a side column when there's room.
+            let art = (ui.available_height() * 0.24).clamp(120.0, 176.0);
+            self.player_hero(ui, &np, art);
+            ui.add_space(16.0);
+            if w >= 940.0 {
+                let h = ui.available_height();
+                let side = 300.0;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    let lib_w = ui.available_width() - side - 18.0;
+                    ui.allocate_ui_with_layout(egui::vec2(lib_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(lib_w);
+                        self.library(ui, &np, None)
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2(side, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(side);
+                        egui::ScrollArea::vertical().id_source("music_side").auto_shrink([false, false]).show(ui, |ui| {
+                            self.chatbox_card(ui, &np);
+                        });
                     });
                 });
-                ui.add_space(16.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| self.library(ui, &np, None),
-                );
-            });
+            } else {
+                self.chatbox_strip(ui, &np);
+                ui.add_space(14.0);
+                self.library(ui, &np, None);
+            }
         } else {
             egui::ScrollArea::vertical().id_source("music_narrow").auto_shrink([false, false]).show(ui, |ui| {
                 self.player_card(ui, &np, 240.0);
                 ui.add_space(12.0);
-                self.chatbox_card(ui, &np);
+                self.chatbox_strip(ui, &np);
                 ui.add_space(20.0);
                 self.library(ui, &np, Some(440.0));
             });
@@ -3057,81 +3092,96 @@ impl AppMonitor {
             ui.add(egui::Label::new(egui::RichText::new(sub).size(14.0).color(t().text_dim)).truncate(true));
             ui.add_space(14.0);
 
-            let dur = tr.duration_s;
-            let frac = if dur > 0.0 { (tr.position_s / dur) as f32 } else { 0.0 };
-            // Streams/videos without a length get no bar, just elapsed time.
-            let seek = if dur > 0.0 { seek_bar(ui, frac, &mut self.seek_drag, true) } else { None };
-            if let Some(f) = seek {
-                let secs = f as f64 * dur;
-                crate::player::send(n.source, crate::player::Cmd::Seek(secs), tr.playing);
-                // Show the new position right away instead of waiting for a poll.
-                match n.source {
-                    crate::player::Source::Spotify => {
-                        if let Some(sp) = self.spotify_now_playing.as_mut() {
-                            sp.progress_ms = (secs * 1000.0) as u64;
-                        }
-                        self.spotify_polled_at = Instant::now();
-                    }
-                    crate::player::Source::Session => {
-                        if let Some(m) = self.media_info.as_mut() {
-                            m.position_secs = secs;
-                        }
-                        self.media_polled_at = Instant::now();
-                    }
-                }
-            }
-            let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
-            ui.horizontal(|ui| {
-                let small = |s: String| egui::RichText::new(s).size(12.0).monospace().color(t().text_muted);
-                ui.label(small(fmt_secs_short(shown)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if dur > 0.0 {
-                        ui.label(small(fmt_secs_short(dur)));
-                    }
-                });
-            });
-            ui.add_space(6.0);
-
-            // Transport, centred.
-            let row_w = 44.0 * 2.0 + 60.0 + 2.0 * 20.0;
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
-                ui.spacing_mut().item_spacing.x = 20.0;
-                let mut cmd = None;
-                ui.vertical(|ui| {
-                    ui.add_space(8.0);
-                    if round_button(ui, ICON_PREV, 22.0, false).on_hover_text("Previous").clicked() {
-                        cmd = Some(crate::player::Cmd::Prev);
-                    }
-                });
-                if round_button(ui, if tr.playing { ICON_PAUSE } else { ICON_PLAY }, 30.0, true).clicked() {
-                    cmd = Some(crate::player::Cmd::TogglePlay);
-                }
-                ui.vertical(|ui| {
-                    ui.add_space(8.0);
-                    if round_button(ui, ICON_NEXT, 22.0, false).on_hover_text("Next").clicked() {
-                        cmd = Some(crate::player::Cmd::Next);
-                    }
-                });
-                if let Some(cmd) = cmd {
-                    crate::player::send(n.source, cmd, tr.playing);
-                }
-            });
+            self.player_seek(ui, n);
+            self.player_transport(ui, n, true);
             ui.add_space(14.0);
             let bins = if tr.playing { crate::loopback::visualizer_spectrum() } else { [0.0; 32] };
             visualizer(ui, &bins, &mut self.vis_peaks, 56.0);
         });
 
-        // Backdrop: card colour, the cover stretched from a 5×5 copy (reads as
-        // a soft blur of its colours), then the card colour again on top so
-        // text keeps contrast on any cover.
-        let rect = inner.response.rect;
+        self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
+    }
+
+    fn player_seek(&mut self, ui: &mut egui::Ui, n: &crate::player::NowPlaying) {
+        let tr = &n.track;
+        let dur = tr.duration_s;
+        let frac = if dur > 0.0 { (tr.position_s / dur) as f32 } else { 0.0 };
+        // Streams/videos without a length get no bar, just elapsed time.
+        let seek = if dur > 0.0 { seek_bar(ui, frac, &mut self.seek_drag, true) } else { None };
+        if let Some(f) = seek {
+            let secs = f as f64 * dur;
+            crate::player::send(n.source, crate::player::Cmd::Seek(secs), tr.playing);
+            // Show the new position right away instead of waiting for a poll.
+            match n.source {
+                crate::player::Source::Spotify => {
+                    if let Some(sp) = self.spotify_now_playing.as_mut() {
+                        sp.progress_ms = (secs * 1000.0) as u64;
+                    }
+                    self.spotify_polled_at = Instant::now();
+                }
+                crate::player::Source::Session => {
+                    if let Some(m) = self.media_info.as_mut() {
+                        m.position_secs = secs;
+                    }
+                    // (the local clock is moved by player::send)
+                    self.media_polled_at = Instant::now();
+                }
+            }
+        }
+        let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
+        ui.horizontal(|ui| {
+            let small = |s: String| egui::RichText::new(s).size(12.0).monospace().color(t().text_muted);
+            ui.label(small(fmt_secs_short(shown)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if dur > 0.0 {
+                    ui.label(small(fmt_secs_short(dur)));
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+    }
+
+    fn player_transport(&mut self, ui: &mut egui::Ui, n: &crate::player::NowPlaying, center: bool) {
+        let tr = &n.track;
+        // Transport (centred, or left-aligned in the wide player).
+        let row_w = 44.0 * 2.0 + 60.0 + 2.0 * 20.0;
+        ui.horizontal(|ui| {
+            if center {
+                ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
+            }
+            ui.spacing_mut().item_spacing.x = 20.0;
+            let mut cmd = None;
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                if round_button(ui, ICON_PREV, 22.0, false).on_hover_text("Previous").clicked() {
+                    cmd = Some(crate::player::Cmd::Prev);
+                }
+            });
+            if round_button(ui, if tr.playing { ICON_PAUSE } else { ICON_PLAY }, 30.0, true).clicked() {
+                cmd = Some(crate::player::Cmd::TogglePlay);
+            }
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                if round_button(ui, ICON_NEXT, 22.0, false).on_hover_text("Next").clicked() {
+                    cmd = Some(crate::player::Cmd::Next);
+                }
+            });
+            if let Some(cmd) = cmd {
+                crate::player::send(n.source, cmd, tr.playing);
+            }
+        });
+    }
+
+    /// Card colour, the cover stretched from a 5×5 copy (reads as a soft blur
+    /// of its colours), then the card colour again so text keeps contrast.
+    fn paint_player_backdrop(&self, ui: &egui::Ui, bg: egui::layers::ShapeIdx, rect: egui::Rect, has_np: bool) {
         let rounding = egui::Rounding::same(18.0);
         let mut shapes = vec![
             egui::Shape::mesh(card_frame().shadow.tessellate(rect, rounding)),
             egui::Shape::rect_filled(rect, rounding, t().card),
         ];
-        if let Some(art) = self.now_art.as_ref().filter(|_| np.is_some()) {
+        if let Some(art) = self.now_art.as_ref().filter(|_| has_np) {
             let light = t().is_light();
             let mut s = egui::epaint::RectShape::filled(
                 rect,
@@ -3146,6 +3196,114 @@ impl AppMonitor {
         }
         shapes.push(egui::Shape::rect_stroke(rect, rounding, egui::Stroke::new(1.0, t().border)));
         ui.painter().set(bg, egui::Shape::Vec(shapes));
+    }
+
+    /// Wide player: cover on the left, track + seek + transport + visualizer
+    /// on the right. Fixed height, so it never scrolls away.
+    fn player_hero(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, art: f32) {
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let inner = egui::Frame::none().inner_margin(egui::Margin::same(20.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 22.0;
+                let tex = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| a.tex.clone());
+                // Video thumbnails keep a 16:9 frame; album covers stay square.
+                let aspect = tex.as_ref().map_or(1.0, |t| t.aspect_ratio());
+                let size = if aspect > 1.15 { egui::vec2(art * 16.0 / 9.0, art) } else { egui::Vec2::splat(art) };
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().add(egui::Shape::mesh(
+                    egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 8.0),
+                        blur: 24.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(if t().is_light() { 50 } else { 120 }),
+                    }
+                    .tessellate(rect, 14.0),
+                ));
+                paint_cover(ui.painter(), rect, tex.as_ref(), 14.0);
+
+                ui.vertical(|ui| {
+                    ui.set_min_height(art);
+                    let Some(n) = np else {
+                        ui.add_space(art / 2.0 - 30.0);
+                        ui.label(egui::RichText::new("Nothing playing").size(22.0).strong().color(t().text));
+                        ui.add_space(4.0);
+                        ui.label(label_dim("Play something in Spotify, YouTube, SoundCloud, or any music app."));
+                        return;
+                    };
+                    let tr = &n.track;
+                    ui.horizontal(|ui| {
+                        let status = if tr.playing { "NOW PLAYING" } else { "PAUSED" };
+                        ui.label(
+                            egui::RichText::new(format!("{status}  ·  {}", n.app.to_uppercase()))
+                                .size(11.5)
+                                .strong()
+                                .color(if tr.playing { t().accent } else { t().text_muted }),
+                        );
+                        if let Some((service, url)) = &n.link {
+                            if service != &n.app {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add(egui::Label::new(egui::RichText::new(format!("Open on {service}  \u{F03CC}")).size(11.5).color(t().text_muted)).sense(egui::Sense::click()))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(24.0).strong().color(t().text)).truncate(true));
+                    let sub = if n.album.is_empty() || n.album == tr.title {
+                        tr.artist.clone()
+                    } else {
+                        format!("{}  ·  {}", tr.artist, n.album)
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(sub).size(14.0).color(t().text_dim)).truncate(true));
+                    ui.add_space((art - 168.0).max(0.0) * 0.5 + 10.0);
+                    self.player_seek(ui, n);
+                    ui.horizontal(|ui| {
+                        self.player_transport(ui, n, false);
+                        ui.add_space(12.0);
+                        if ui.available_width() > 120.0 {
+                            let bins = if tr.playing { crate::loopback::visualizer_spectrum() } else { [0.0; 32] };
+                            ui.vertical(|ui| {
+                                ui.add_space(8.0);
+                                visualizer(ui, &bins, &mut self.vis_peaks, 44.0);
+                            });
+                        }
+                    });
+                });
+            });
+        });
+        self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
+    }
+
+    /// One-line chatbox control for layouts without a side column.
+    fn chatbox_strip(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>) {
+        card_frame().inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if switch(ui, &mut self.chatbox.live, "Chatbox").changed() {
+                    self.chatbox.save();
+                }
+                let preview = np.as_ref().map(|n| crate::chatbox::render(&self.chatbox.template, &n.track));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("\u{F03EB}").on_hover_text("Edit template").clicked() {
+                        self.selected_section = MenuSection::Chatbox;
+                    }
+                    if ui.add_enabled(preview.is_some(), egui::Button::new("\u{F06A0}")).on_hover_text("Send once").clicked() {
+                        if let Some(msg) = preview.clone() {
+                            self.send_chatbox(msg, true);
+                        }
+                    }
+                    let text = preview.filter(|p| !p.is_empty()).unwrap_or_else(|| "Nothing playing".into());
+                    ui.add(egui::Label::new(egui::RichText::new(text.replace('\n', "  ")).size(12.5).color(t().text_dim)).truncate(true));
+                });
+            });
+        });
     }
 
     /// The one chatbox sender for music (Spotify or any app), using the

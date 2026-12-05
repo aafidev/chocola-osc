@@ -37,6 +37,10 @@ pub struct NowPlaying {
     pub uri: Option<String>,
     /// Stable per-track key + where to load the cover from.
     pub art: Option<(String, CoverSrc)>,
+    /// Public https cover (Discord can only show URLs).
+    pub art_url: Option<String>,
+    /// ("YouTube", url) — where the song lives.
+    pub link: Option<(String, String)>,
 }
 
 /// Prefer whichever source is actually playing; Spotify first on ties since
@@ -54,6 +58,9 @@ pub fn pick(spotify: Option<NowPlaying>, session: Option<NowPlaying>) -> Option<
 /// block). `playing` is the state shown to the user (Spotify needs it to
 /// choose pause vs resume).
 pub fn send(source: Source, cmd: Cmd, playing: bool) {
+    if let (Source::Session, Cmd::Seek(s)) = (source, cmd) {
+        crate::media::note_seek(s);
+    }
     std::thread::spawn(move || match source {
         Source::Session => crate::media::control(cmd),
         Source::Spotify => {
@@ -156,6 +163,8 @@ mod tests {
             app: String::new(),
             uri: None,
             art: None,
+            art_url: None,
+            link: None,
         })
     }
 

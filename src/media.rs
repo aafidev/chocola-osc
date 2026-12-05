@@ -3,6 +3,7 @@
 //! play/pause/skip/seek.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
@@ -24,6 +25,10 @@ pub struct MediaInfo {
     pub position_secs: f64,
     /// Total track duration in seconds. 0.0 if unknown.
     pub duration_secs: f64,
+    /// The session's own timeline belongs to this track. Browsers often send
+    /// none, or keep the previous video's; then `position_secs` is counted
+    /// locally from when the track started and `duration_secs` is 0.
+    pub timeline_ok: bool,
     /// Encoded cover image (JPEG/PNG) from the session, if the app has one.
     pub thumbnail: Option<Arc<Vec<u8>>>,
 }
@@ -82,6 +87,38 @@ fn current_session() -> windows::core::Result<Session> {
 /// rather than on every 2 s poll.
 static THUMB: Mutex<Option<(String, Option<Arc<Vec<u8>>>)>> = Mutex::new(None);
 
+/// Local play clock for the current track (see `MediaInfo::timeline_ok`).
+struct Clock {
+    key: String,
+    played: f64,
+    last: Instant,
+    playing: bool,
+    /// When this track was first seen, as a WinRT DateTime (100 ns ticks).
+    changed_ticks: i64,
+    /// First track since Chocola started: its timeline can predate us.
+    first: bool,
+}
+static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+
+fn now_ticks() -> i64 {
+    // DateTime is 100 ns ticks since 1601-01-01 (UTC).
+    (chrono::Utc::now().timestamp_micros() + 11_644_473_600_000_000) * 10
+}
+
+/// Seeks don't always come back through the session; move the local clock too.
+pub fn note_seek(secs: f64) {
+    if let Some(c) = CLOCK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        c.played = secs.max(0.0);
+        c.last = Instant::now();
+    }
+}
+
+/// Is the session timeline about this track? `updated` = its LastUpdatedTime.
+fn timeline_fresh(end: f64, pos: f64, updated: i64, changed: i64, first: bool) -> bool {
+    const SLACK: i64 = 3 * 10_000_000;
+    end > 0.0 && pos <= end + 2.0 && (first || updated >= changed - SLACK)
+}
+
 fn try_get() -> windows::core::Result<Option<MediaInfo>> {
     let session = match current_session() {
         Ok(s) => s,
@@ -101,35 +138,60 @@ fn try_get() -> windows::core::Result<Option<MediaInfo>> {
         .map(|s| s == Status::Playing)
         .unwrap_or(false);
 
-    let (position_secs, duration_secs) = session
-        .GetTimelineProperties()
-        .map(|tl| {
-            let secs = |ticks: i64| ticks.max(0) as f64 / 10_000_000.0;
-            let mut pos = tl.Position().map(|t| secs(t.Duration)).unwrap_or(0.0);
-            let end = tl.EndTime().map(|t| secs(t.Duration)).unwrap_or(0.0);
-            if is_playing {
-                if let Ok(updated) = tl.LastUpdatedTime() {
-                    // DateTime is 100 ns ticks since 1601-01-01 (UTC).
-                    let now = (chrono::Utc::now().timestamp_micros() + 11_644_473_600_000_000) * 10;
-                    let since = secs(now - updated.UniversalTime);
-                    if since < 24.0 * 3600.0 {
-                        pos += since;
-                    }
-                }
-            }
-            if end > 0.0 {
-                pos = pos.min(end);
-            }
-            (pos, end)
-        })
-        .unwrap_or((0.0, 0.0));
-
     let source_app = session
         .SourceAppUserModelId()
         .map(|h| h.to_string())
         .unwrap_or_else(|_| "Unknown".to_string());
-
     let key = format!("{source_app}\u{1}{title}\u{1}{artist}\u{1}{album}");
+
+    let now = now_ticks();
+    let secs = |ticks: i64| ticks.max(0) as f64 / 10_000_000.0;
+    // (position advanced to now, end, last updated)
+    let (raw_pos, end, updated) = session
+        .GetTimelineProperties()
+        .map(|tl| {
+            let mut pos = tl.Position().map(|t| secs(t.Duration)).unwrap_or(0.0);
+            let end = tl.EndTime().map(|t| secs(t.Duration)).unwrap_or(0.0);
+            let updated = tl.LastUpdatedTime().map(|u| u.UniversalTime).unwrap_or(0);
+            if is_playing && updated > 0 {
+                let since = secs(now - updated);
+                if since < 24.0 * 3600.0 {
+                    pos += since;
+                }
+            }
+            (pos, end, updated)
+        })
+        .unwrap_or((0.0, 0.0, 0));
+
+    let (position_secs, duration_secs, timeline_ok) = {
+        let mut guard = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let first = guard.is_none();
+        let c = guard.get_or_insert_with(|| Clock {
+            key: String::new(),
+            played: 0.0,
+            last: Instant::now(),
+            playing: false,
+            changed_ticks: now,
+            first: true,
+        });
+        if c.key != key {
+            *c = Clock { key: key.clone(), played: 0.0, last: Instant::now(), playing: is_playing, changed_ticks: now, first };
+        } else {
+            if c.playing {
+                c.played += c.last.elapsed().as_secs_f64();
+            }
+            c.last = Instant::now();
+            c.playing = is_playing;
+        }
+        if timeline_fresh(end, raw_pos, updated, c.changed_ticks, c.first) {
+            let pos = raw_pos.min(end);
+            c.played = pos;
+            (pos, end, true)
+        } else {
+            (c.played, 0.0, false)
+        }
+    };
+
     let thumbnail = {
         let mut cache = THUMB.lock().unwrap_or_else(|e| e.into_inner());
         match cache.as_ref() {
@@ -152,6 +214,7 @@ fn try_get() -> windows::core::Result<Option<MediaInfo>> {
         source_app,
         position_secs,
         duration_secs,
+        timeline_ok,
         thumbnail,
     }))
 }
@@ -192,5 +255,27 @@ pub fn control(cmd: Cmd) {
     };
     if let Err(e) = run() {
         eprintln!("[media] {cmd:?} failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: i64 = 10_000_000;
+
+    #[test]
+    fn stale_timelines_are_ignored() {
+        let changed = 1_000 * S;
+        // Updated after the track changed: trusted.
+        assert!(timeline_fresh(200.0, 10.0, changed + 5 * S, changed, false));
+        // Last updated for the previous video: not trusted.
+        assert!(!timeline_fresh(200.0, 10.0, changed - 60 * S, changed, false));
+        // No length at all (Firefox): not trusted.
+        assert!(!timeline_fresh(0.0, 10.0, changed + S, changed, false));
+        // Position past the end: the end belongs to something else.
+        assert!(!timeline_fresh(100.0, 150.0, changed + S, changed, false));
+        // The track that was already playing when Chocola started.
+        assert!(timeline_fresh(200.0, 10.0, changed - 600 * S, changed, true));
     }
 }
