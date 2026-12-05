@@ -74,7 +74,10 @@ enum Action {
     OpenOn(u8), // 0 left, 1 right, 2 world
     ToggleWatch,
     PlayspaceNudge(i32), // millimetres
+    PlayspaceSet(i32),   // millimetres
     PlayspaceReset,
+    /// Move continuously while the trigger is held (+1 up, -1 down).
+    PlayspaceHold(i32),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -300,12 +303,12 @@ fn run_session() {
     let mut section = Section::Home;
     let mut hover: Option<(f32, f32)> = None;
     let mut hits: Vec<Hit> = Vec::new();
-    let mut last_sig: Option<(u8, i32, u64, i32, bool, u64)> = None;
+    let mut last_sig: Option<(u8, i32, u64, i32, bool, u64, Option<i32>)> = None;
     let mut last_anchor: Option<(u8, u32)> = None;
     let mut last_main_vis = false;
     let mut dash_hover: Option<(f32, f32)> = None;
     let mut dash_hits: Vec<Hit> = Vec::new();
-    let mut last_dash_sig: Option<(bool, bool, u8, i32, i32, ThemeId)> = None;
+    let mut last_dash_sig: Option<(bool, bool, u8, i32, i32, ThemeId, Option<i32>)> = None;
 
     while enabled() {
         // SteamVR shutting down: vrserver kills overlay apps that don't
@@ -387,17 +390,17 @@ fn run_session() {
 
         // --- dashboard control tab interaction ---
         if unsafe { ov.IsDashboardVisible.unwrap()() } {
-            let (mv, cl) = unsafe { poll(ov, dash, DASH_H as f32) };
-            if mv.is_some() { dash_hover = mv; }
-            if let Some((cx, cy)) = cl {
+            let ptr = unsafe { poll(ov, dash, DASH_H as f32) };
+            if ptr.moved.is_some() { dash_hover = ptr.moved; }
+            if ptr.left { dash_hover = None; }
+            track_hold(&ptr, &dash_hits);
+            if let Some((cx, cy)) = ptr.pressed {
                 if let Some(h) = dash_hits.iter().find(|h| h.contains(cx, cy)) {
                     match h.action {
                         Action::OpenOn(m) => { set_attach(m); set_panel_shown(true); }
                         Action::ClosePanel => set_panel_shown(false),
                         Action::ToggleWatch => WATCH.store(!watch(), Ordering::Relaxed),
-                        Action::PlayspaceNudge(d) => crate::playspace::nudge_mm(d),
-                        Action::PlayspaceReset => crate::playspace::reset(),
-                        _ => {}
+                        ref a => playspace_click(a),
                     }
                     last_dash_sig = None;
                 }
@@ -405,7 +408,7 @@ fn run_session() {
             let dhi = dash_hover
                 .and_then(|(x, y)| dash_hits.iter().position(|h| h.contains(x, y)))
                 .map(|i| i as i32).unwrap_or(-1);
-            let dsig = (panel_shown(), watch(), attach(), dhi, crate::playspace::applied_mm(), data.theme);
+            let dsig = (panel_shown(), watch(), attach(), dhi, crate::playspace::applied_mm(), data.theme, crate::playspace::holding());
             if last_dash_sig != Some(dsig) {
                 let (img, dh) = render_dash(dash_hover, data.theme);
                 dash_hits = dh;
@@ -418,9 +421,11 @@ fn run_session() {
 
         // --- main menu interaction (only while shown) ---
         if want_main {
-            let (mv, cl) = unsafe { poll(ov, main, PANEL_H as f32) };
-            if mv.is_some() { hover = mv; }
-            if let Some((cx, cy)) = cl {
+            let ptr = unsafe { poll(ov, main, PANEL_H as f32) };
+            if ptr.moved.is_some() { hover = ptr.moved; }
+            if ptr.left { hover = None; }
+            track_hold(&ptr, &hits);
+            if let Some((cx, cy)) = ptr.pressed {
                 if let Some(h) = hits.iter().find(|h| h.contains(cx, cy)) {
                     match h.action {
                         Action::Switch(s) => section = s,
@@ -440,9 +445,7 @@ fn run_session() {
                             }
                         }
                         Action::ClosePanel => set_panel_shown(false),
-                        Action::PlayspaceNudge(d) => crate::playspace::nudge_mm(d),
-                        Action::PlayspaceReset => crate::playspace::reset(),
-                        _ => {}
+                        ref a => playspace_click(a),
                     }
                     last_sig = None;
                 }
@@ -478,6 +481,7 @@ fn run_session() {
                 crate::playspace::applied_mm(),
                 crate::playspace::connected(),
                 vis_sig,
+                crate::playspace::holding(),
             );
             if last_sig != Some(sig) {
                 let (img, new_hits) = render(section, hover, &data, vis.as_ref());
@@ -503,29 +507,57 @@ fn run_session() {
 
 /// Drain pending overlay mouse events for one handle. Returns the latest move
 /// and the latest button-down, both in top-left pixel coords (`ph` = panel height).
-unsafe fn poll(
-    ov: &sys::VR_IVROverlay_FnTable,
-    handle: sys::VROverlayHandle_t,
-    ph: f32,
-) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
-    let mut mv = None;
-    let mut cl = None;
+/// Laser input on an overlay since the last call (panel pixel coordinates).
+#[derive(Default)]
+struct Pointer {
+    moved: Option<(f32, f32)>,
+    pressed: Option<(f32, f32)>,
+    released: bool,
+    /// The laser left the overlay.
+    left: bool,
+}
+
+unsafe fn poll(ov: &sys::VR_IVROverlay_FnTable, handle: sys::VROverlayHandle_t, ph: f32) -> Pointer {
+    let mut p = Pointer::default();
     let mut ev: sys::VREvent_t = std::mem::zeroed();
     let sz = std::mem::size_of::<sys::VREvent_t>() as u32;
     while ov.PollNextOverlayEvent.unwrap()(handle, &mut ev, sz) {
+        let m = ev.data.mouse;
         match ev.eventType {
-            t if t == sys::EVREventType_VREvent_MouseMove as u32 => {
-                let m = ev.data.mouse;
-                mv = Some((m.x, ph - m.y));
-            }
-            t if t == sys::EVREventType_VREvent_MouseButtonDown as u32 => {
-                let m = ev.data.mouse;
-                cl = Some((m.x, ph - m.y));
-            }
+            t if t == sys::EVREventType_VREvent_MouseMove as u32 => p.moved = Some((m.x, ph - m.y)),
+            t if t == sys::EVREventType_VREvent_MouseButtonDown as u32 => p.pressed = Some((m.x, ph - m.y)),
+            t if t == sys::EVREventType_VREvent_MouseButtonUp as u32 => p.released = true,
+            t if t == sys::EVREventType_VREvent_FocusLeave as u32 => p.left = true,
             _ => {}
         }
     }
-    (mv, cl)
+    p
+}
+
+/// Hold-to-move bookkeeping shared by the panel and the dashboard tab:
+/// pressing a hold button starts moving; releasing, leaving the overlay, or
+/// sliding off the button stops.
+fn track_hold(p: &Pointer, hits: &[Hit]) {
+    let on_hold = |x: f32, y: f32| hits.iter().any(|h| matches!(h.action, Action::PlayspaceHold(_)) && h.contains(x, y));
+    if let Some((x, y)) = p.pressed {
+        if let Some(Action::PlayspaceHold(d)) = hits.iter().find(|h| h.contains(x, y)).map(|h| h.action.clone()) {
+            crate::playspace::start_hold(d);
+        }
+    }
+    let slid_off = p.moved.map_or(false, |(x, y)| !on_hold(x, y));
+    if crate::playspace::holding().is_some() && (p.released || p.left || slid_off) {
+        crate::playspace::stop_hold();
+    }
+}
+
+/// Click actions shared by the panel and the dashboard tab.
+fn playspace_click(a: &Action) {
+    match a {
+        Action::PlayspaceNudge(d) => crate::playspace::nudge_mm(*d),
+        Action::PlayspaceSet(mm) => crate::playspace::set_target_mm(*mm),
+        Action::PlayspaceReset => crate::playspace::reset(),
+        _ => {}
+    }
 }
 
 /// Watch-gaze test: true when the HMD is looking toward the hand and the hand is
@@ -948,7 +980,7 @@ fn fmt_s(s: f64) -> String {
 }
 
 fn fmt_cm(mm: i32) -> String {
-    if mm == 0 { "0 cm".into() } else { format!("{:+.1} cm", mm as f32 / 10.0).replace('-', "−") }
+    crate::playspace::format_offset(mm)
 }
 
 // ── dashboard control tab ────────────────────────────────────────────────────
@@ -992,17 +1024,20 @@ fn render_dash(hover: Option<(f32, f32)>, theme: ThemeId) -> (RgbaImage, Vec<Hit
     let row = R::new(x, 264.0, iw, 76.0);
     let card = cv.p.card;
     cv.rect(row, 18.0, card);
-    cv.overline(x + 20.0, row.y + 24.0, muted, "HEIGHT");
+    cv.overline(x + 20.0, row.y + 24.0, muted, "HEIGHT  ·  HOLD TO MOVE");
     let mm = crate::playspace::applied_mm();
     cv.text(x + 20.0, row.y + 52.0, 24.0, text, &fmt_cm(mm));
+    // Hold ▼ / ▲ to move, tap reset to go back to the floor.
+    let holding = crate::playspace::holding();
     let btns = [
-        (Action::PlayspaceNudge(-50), "−5"),
-        (Action::PlayspaceNudge(50), "+5"),
-        (Action::PlayspaceReset, "\u{F0450}"),
+        (Action::PlayspaceHold(-1), "\u{F0140}", holding == Some(-1)),
+        (Action::PlayspaceHold(1), "\u{F0143}", holding == Some(1)),
+        (Action::PlayspaceReset, "\u{F0450}", false),
     ];
     let mut bx = row.x + row.w - 10.0 - 3.0 * 76.0 - 2.0 * 8.0;
-    for (action, label) in btns {
-        cv.button(R::new(bx, row.y + 10.0, 76.0, 56.0), action, Kind::Plain, 22.0, label);
+    for (action, label, active) in btns {
+        let kind = if active { Kind::Accent } else { Kind::Plain };
+        cv.button(R::new(bx, row.y + 10.0, 76.0, 56.0), action, kind, 30.0, label);
         bx += 84.0;
     }
 
@@ -1070,7 +1105,7 @@ fn render(section: Section, hover: Option<(f32, f32)>, o: &Overview, vis: Option
     match section {
         Section::Home => home(&mut cv, o, x0, cw),
         Section::Music => music(&mut cv, o, x0, cw, vis),
-        Section::Height => height(&mut cv, x0, cw),
+        Section::Height => height(&mut cv, x0, cw, crate::playspace::connected(), crate::playspace::applied_mm(), crate::playspace::holding()),
         Section::Apps => apps(&mut cv, o, x0, cw),
     }
     cv.finish()
@@ -1185,37 +1220,61 @@ fn music(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32, vis: Option<&[f32; 32]
     }
 }
 
-fn height(cv: &mut Canvas, x0: f32, cw: f32) {
-    let (card, text, dim, muted) = (cv.p.card, cv.p.text, cv.p.dim, cv.p.muted);
-    let connected = crate::playspace::connected();
-    let mm = crate::playspace::applied_mm();
-
-    let r = R::new(x0, TOP, cw, 176.0);
-    cv.rect(r, 20.0, card);
-    if connected {
-        cv.text_center(r.cx(), r.y + 78.0, 72.0, text, &fmt_cm(mm));
-        let sub = match mm {
-            0 => "At your real floor",
-            m if m > 0 => "Above your real floor",
-            _ => "Below your real floor",
-        };
-        cv.text_center(r.cx(), r.y + 140.0, 19.0, dim, sub);
-    } else {
+fn height(cv: &mut Canvas, x0: f32, cw: f32, connected: bool, mm: i32, holding: Option<i32>) {
+    let (card, text, dim, muted, accent) = (cv.p.card, cv.p.text, cv.p.dim, cv.p.muted, cv.p.accent);
+    if !connected {
+        let r = R::new(x0, TOP, cw, 176.0);
+        cv.rect(r, 20.0, card);
         cv.text_center(r.cx(), r.y + 76.0, 28.0, dim, "Playspace unavailable");
         let st = crate::playspace::status();
         cv.text_center(r.cx(), r.y + 120.0, 17.0, muted, &fit(17.0, &st, r.w - 48.0));
         return;
     }
+    let gap = 16.0;
+    let left_w = 300.0;
+    let rx = x0 + left_w + gap;
+    let rw = cw - left_w - gap;
 
-    let steps = [(-100, "−10 cm"), (-10, "−1 cm"), (10, "+1 cm"), (100, "+10 cm")];
-    let bw = (cw - 3.0 * 14.0) / 4.0;
-    for (i, (d, label)) in steps.into_iter().enumerate() {
-        let r = R::new(x0 + i as f32 * (bw + 14.0), TOP + 196.0, bw, 92.0);
-        cv.button(r, Action::PlayspaceNudge(d), Kind::Plain, 26.0, label);
+    // Left: current height + presets.
+    let r = R::new(x0, TOP, left_w, 190.0);
+    cv.rect(r, 22.0, card);
+    cv.overline(r.x + 24.0, r.y + 32.0, muted, "HEIGHT");
+    cv.text_fit(r.x + 22.0, r.y + 98.0, 60.0, if mm == 0 { text } else { accent }, &fmt_cm(mm), r.w - 40.0);
+    let sub = match mm {
+        0 => "At your real floor",
+        m if m > 0 => "Above your real floor",
+        _ => "Below your real floor",
+    };
+    cv.text(r.x + 24.0, r.y + 158.0, 18.0, dim, sub);
+
+    let presets = [(Action::PlayspaceReset, "Floor"), (Action::PlayspaceSet(500), "+50 cm"), (Action::PlayspaceSet(1000), "+1 m"), (Action::PlayspaceSet(3000), "+3 m")];
+    let pw = (left_w - gap) / 2.0;
+    for (i, (action, label)) in presets.into_iter().enumerate() {
+        let (col, row) = (i % 2, i / 2);
+        let target = match action { Action::PlayspaceSet(t) => t, _ => 0 };
+        let kind = if mm == target { Kind::Accent } else { Kind::Plain };
+        let pr = R::new(x0 + col as f32 * (pw + gap), TOP + 206.0 + row as f32 * (80.0 + gap), pw, 80.0);
+        cv.button(pr, action, kind, 22.0, label);
     }
-    let kind = if mm == 0 { Kind::Plain } else { Kind::Accent };
-    cv.button(R::new(x0, TOP + 304.0, cw, 68.0), Action::PlayspaceReset, kind, 21.0, "\u{F0450}  Back to real floor");
-    cv.text(x0 + 4.0, TOP + 404.0, 16.0, muted, "Your floor is restored when Chocola or SteamVR closes.");
+
+    // Right: big hold buttons, then fine steps.
+    let hold_h = 140.0;
+    for (i, (dir, icon, label)) in [(1, "\u{F0143}", "Hold to rise"), (-1, "\u{F0140}", "Hold to sink")].into_iter().enumerate() {
+        let hr = R::new(rx, TOP + i as f32 * (hold_h + gap), rw, hold_h);
+        let kind = if holding == Some(dir) { Kind::Accent } else { Kind::Plain };
+        let fg = cv.button_bg(hr, 24.0, Action::PlayspaceHold(dir), kind);
+        let lw = text_width(26.0, label) + 76.0;
+        let lx = hr.cx() - lw / 2.0;
+        cv.text(lx, hr.cy(), 52.0, fg, icon);
+        cv.text(lx + 76.0, hr.cy(), 26.0, fg, label);
+    }
+    let steps = [(-100, "−10 cm"), (-10, "−1 cm"), (10, "+1 cm"), (100, "+10 cm")];
+    let sw = (rw - 3.0 * 10.0) / 4.0;
+    for (i, (d, label)) in steps.into_iter().enumerate() {
+        let sr = R::new(rx + i as f32 * (sw + 10.0), TOP + 2.0 * (hold_h + gap), sw, 80.0);
+        cv.button(sr, Action::PlayspaceNudge(d), Kind::Plain, 20.0, label);
+    }
+    cv.text(x0 + 4.0, BOTTOM - 4.0, 15.0, muted, "Hold speeds up the longer you hold. Your floor is restored when Chocola or SteamVR closes.");
 }
 
 fn apps(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
@@ -1302,6 +1361,12 @@ mod tests {
             .map(|(s, _, l)| (format!("vr_{l}"), render(*s, Some((120.0, 200.0)), &o, Some(&vis)), (PANEL_W as f32, PANEL_H as f32)))
             .collect();
         pages.push(("vr_dash".into(), render_dash(Some((300.0, 200.0)), o.theme), (DASH_W as f32, DASH_H as f32)));
+        // Height page as it looks connected to SteamVR, while holding "rise".
+        let mut cv = Canvas::new(PANEL_W, PANEL_H, None, ThemeId::Ink);
+        let bg = cv.p.bg;
+        cv.rect(R::new(0.0, 0.0, PANEL_W as f32, PANEL_H as f32), 32.0, bg);
+        height(&mut cv, RAIL_W + 24.0, PANEL_W as f32 - RAIL_W - 52.0, true, 1250, Some(1));
+        pages.push(("vr_height_live".into(), cv.finish(), (PANEL_W as f32, PANEL_H as f32)));
         for theme in [ThemeId::Paper, ThemeId::Chocola] {
             let mut o2 = sample();
             o2.theme = theme;

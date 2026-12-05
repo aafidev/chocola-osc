@@ -611,7 +611,11 @@ impl Default for AppMonitor {
             last_joystick_pos: egui::Vec2::ZERO,
 
 
-            selected_section: MenuSection::Home,
+            selected_section: match std::env::var("CHOCOLA_PAGE").as_deref() {
+                Ok("vrchat") => MenuSection::VRChat,
+                Ok("playspace") => MenuSection::Playspace,
+                _ => MenuSection::Home,
+            },
 
             spotify_authenticated: false,
 
@@ -2208,7 +2212,8 @@ fn playspace_page(ui: &mut egui::Ui) {
 
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        if !playspace::connected() {
+        // CHOCOLA_PLAYSPACE_PREVIEW shows the controls without SteamVR (layout checks).
+        if !playspace::connected() && std::env::var_os("CHOCOLA_PLAYSPACE_PREVIEW").is_none() {
             ui.label(overline("STEAMVR"));
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Not connected to SteamVR").size(16.0).strong().color(t().text));
@@ -2226,45 +2231,82 @@ fn playspace_page(ui: &mut egui::Ui) {
             return;
         }
 
-        ui.label(overline("HEIGHT OFFSET"));
+        ui.label(overline("HEIGHT"));
         ui.add_space(4.0);
         let mm = playspace::applied_mm();
         ui.label(
-            egui::RichText::new(format!("{:+.1} cm", mm as f32 / 10.0))
-                .size(40.0)
+            egui::RichText::new(playspace::format_offset(mm))
+                .size(44.0)
                 .strong()
                 .color(if mm == 0 { t().text } else { t().accent }),
         );
-        ui.add_space(10.0);
+        ui.label(label_dim(match mm {
+            0 => "At your real floor",
+            m if m > 0 => "Above your real floor",
+            _ => "Below your real floor",
+        }));
+        ui.add_space(14.0);
 
+        // Hold to move: starts slow, speeds up the longer you hold.
         ui.horizontal(|ui| {
-            for (label, delta) in [("▼ 10 cm", -100), ("▼ 1 cm", -10), ("▲ 1 cm", 10), ("▲ 10 cm", 100)] {
-                if ui.button(label).clicked() {
-                    playspace::nudge_mm(delta);
+            let holding = playspace::holding();
+            // Which hold this page started, so it never cancels a hold from VR.
+            let key = egui::Id::new("desk_playspace_hold");
+            let mine: Option<i32> = ui.data(|d| d.get_temp(key)).flatten();
+            for (dir, label) in [(1, "\u{F0143}  Hold to rise"), (-1, "\u{F0140}  Hold to sink")] {
+                let active = holding == Some(dir);
+                let btn = egui::Button::new(egui::RichText::new(label).size(15.0).color(if active { on_accent() } else { t().text }))
+                    .min_size(egui::vec2(170.0, 44.0))
+                    .fill(if active { t().accent } else { t().card });
+                let r = ui.add(btn);
+                if r.is_pointer_button_down_on() {
+                    if !active {
+                        playspace::start_hold(dir);
+                        ui.data_mut(|d| d.insert_temp(key, Some(dir)));
+                    }
+                    ui.ctx().request_repaint();
+                } else if mine == Some(dir) {
+                    playspace::stop_hold();
+                    ui.data_mut(|d| d.insert_temp(key, None::<i32>));
                 }
-            }
-            ui.add_space(8.0);
-            if ui.add_enabled(playspace::target_mm() != 0, egui::Button::new("Reset")).clicked() {
-                playspace::reset();
             }
         });
         ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label_dim("Step"));
+            for (label, delta) in [("−10 cm", -100), ("−1 cm", -10), ("+1 cm", 10), ("+10 cm", 100)] {
+                if ui.add(egui::Button::new(label).min_size(egui::vec2(64.0, 30.0))).clicked() {
+                    playspace::nudge_mm(delta);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label_dim("Jump to"));
+            for (label, target) in [("Floor", 0), ("+50 cm", 500), ("+1 m", 1000), ("+3 m", 3000), ("+10 m", 10_000)] {
+                if chip(ui, label, playspace::target_mm() == target).clicked() {
+                    playspace::set_target_mm(target);
+                }
+            }
+        });
+        ui.add_space(14.0);
 
-        let mut cm = playspace::target_mm() as f32 / 10.0;
-        let slider = egui::Slider::new(
-            &mut cm,
-            playspace::MIN_MM as f32 / 10.0..=playspace::MAX_MM as f32 / 10.0,
-        )
-        .step_by(0.5)
-        .suffix(" cm");
-        if ui.add_sized([ui.available_width(), 20.0], slider).changed() {
-            playspace::set_target_mm((cm * 10.0).round() as i32);
+        // Fine drag over the everyday range; holds and presets go further.
+        const SLIDER_MAX_MM: i32 = 10_000;
+        let mut m = playspace::target_mm().min(SLIDER_MAX_MM) as f32 / 1000.0;
+        ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(120.0);
+        let slider = egui::Slider::new(&mut m, playspace::MIN_MM as f32 / 1000.0..=SLIDER_MAX_MM as f32 / 1000.0)
+            .suffix(" m")
+            .fixed_decimals(2)
+            .trailing_fill(true);
+        if ui.add(slider).changed() {
+            playspace::set_target_mm((m * 1000.0).round() as i32);
         }
         ui.add_space(8.0);
         ui.label(egui::RichText::new(playspace::status()).size(12.0).color(t().text_dim));
         ui.label(
             egui::RichText::new(
-                "Also in VR: SteamVR dashboard → Chocola tab. Your floor goes back to normal when the overlay is turned off or Chocola closes.",
+                "Also in VR: the Height page on the Chocola panel, or SteamVR dashboard → Chocola. Your floor goes back to normal when the overlay is turned off or Chocola closes.",
             )
             .size(12.0)
             .color(t().text_muted),

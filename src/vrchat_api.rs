@@ -223,6 +223,14 @@ pub struct VRChatUserDetail {
     pub note: String,
     #[serde(default)]
     pub badges: Vec<VRChatBadge>,
+    /// Profile banner: "avatarBanner" | "color" | "customImage".
+    #[serde(rename = "bannerType", default)]
+    pub banner_type: String,
+    #[serde(rename = "bannerUrl", default)]
+    pub banner_url: String,
+    /// Six hex digits, no '#'.
+    #[serde(rename = "bannerColor", default)]
+    pub banner_color: String,
     /// Group the user is currently representing (shown under their name in-game)
     #[serde(rename = "representedGroup")]
     pub represented_group: Option<VRChatGroupRef>,
@@ -761,12 +769,14 @@ pub fn spawn_worker(cmd_rx: Receiver<VRChatCommand>, event_tx: Sender<VRChatEven
 
 /// Thumbnail size by cache-key prefix.
 fn image_size_for(key: &str) -> u32 {
-    if key.starts_with("profile_") || key.starts_with("avatar_img_") || key.starts_with("world_") {
+    if key.starts_with("avatar_img_") {
+        // Profile banner: shown up to ~800 px wide, so keep it sharp.
+        1024
+    } else if key.starts_with("profile_") || key.starts_with("world_") {
         256
-    } else if key.starts_with("badge_") {
-        32
     } else {
-        64
+        // Friend rows, feed thumbnails, badges.
+        96
     }
 }
 
@@ -995,8 +1005,32 @@ async fn api_get_user_detail(client: &reqwest::Client, user_id: &str) -> Result<
     if !resp.status().is_success() {
         return Err(format!("User detail: HTTP {}", resp.status()));
     }
-    resp.json::<VRChatUserDetail>().await
-        .map_err(|e| format!("Parse error: {}", e))
+    let mut raw: serde_json::Value = resp.json().await.map_err(|e| format!("Parse error: {}", e))?;
+    // /users/{id} no longer carries badges, banner or avatar pictures; the
+    // newer /profile/{id} does. Merge it in (best effort).
+    if let Ok(r) = client.get(format!("{}/profile/{}", BASE, user_id)).send().await {
+        if r.status().is_success() {
+            if let (Ok(serde_json::Value::Object(prof)), Some(base)) = (r.json::<serde_json::Value>().await, raw.as_object_mut()) {
+                for (k, v) in prof {
+                    let empty = match base.get(&k) {
+                        None | Some(serde_json::Value::Null) => true,
+                        Some(serde_json::Value::String(s)) => s.is_empty(),
+                        Some(serde_json::Value::Array(a)) => a.is_empty(),
+                        _ => false,
+                    };
+                    if empty {
+                        base.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+    if std::env::var_os("CHOCOLA_DUMP_USER").is_some() {
+        let mut v = raw.clone();
+        if let Some(o) = v.as_object_mut() { o.remove("bio"); o.remove("note"); }
+        eprintln!("[USERDUMP] {}", v);
+    }
+    serde_json::from_value(raw).map_err(|e| format!("Parse error: {}", e))
 }
 
 async fn api_search_users(client: &reqwest::Client, query: &str) -> Result<Vec<VRChatFriend>, String> {

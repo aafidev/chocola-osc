@@ -23,9 +23,26 @@ use std::time::{Duration, Instant};
 use once_cell::sync::Lazy;
 use openvr_sys as sys;
 
-/// Offset range in millimetres (positive = you go up).
-pub const MIN_MM: i32 = -1000;
-pub const MAX_MM: i32 = 3000;
+/// Offset range in millimetres (positive = you go up): 2 m down to 50 m up.
+pub const MIN_MM: i32 = -2000;
+pub const MAX_MM: i32 = 50_000;
+
+/// Hold-to-move: starts slow for fine control, speeds up the longer you hold.
+const HOLD_START_MM_S: f32 = 150.0;
+const HOLD_ACCEL_MM_S2: f32 = 600.0;
+const HOLD_MAX_MM_S: f32 = 3000.0;
+/// A hold that never gets its release event (laser left the panel) stops itself.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Direction (+1 up / -1 down), when the hold began, last applied step, and
+/// the sub-millimetre remainder carried between steps.
+struct Hold {
+    dir: i32,
+    since: Instant,
+    last: Instant,
+    carry: f32,
+}
+static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
 
 static TARGET_MM: AtomicI32 = AtomicI32::new(0);
 static APPLIED_MM: AtomicI32 = AtomicI32::new(0);
@@ -45,7 +62,47 @@ pub fn nudge_mm(delta: i32) {
     set_target_mm(target_mm() + delta);
 }
 pub fn reset() {
+    stop_hold();
     set_target_mm(0);
+}
+
+/// Start moving continuously (+1 up, -1 down) until `stop_hold`.
+pub fn start_hold(dir: i32) {
+    let now = Instant::now();
+    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Hold { dir: dir.signum(), since: now, last: now, carry: 0.0 });
+}
+
+pub fn stop_hold() {
+    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn holding() -> Option<i32> {
+    HOLD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.dir)
+}
+
+/// Hold speed after holding for `secs`.
+fn hold_speed(secs: f32) -> f32 {
+    (HOLD_START_MM_S + HOLD_ACCEL_MM_S2 * secs).min(HOLD_MAX_MM_S)
+}
+
+/// Advance an active hold to `now` (called by the VR thread every tick).
+fn advance_hold(now: Instant) {
+    let mut guard = HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = guard.as_mut() else { return };
+    if now.duration_since(h.since) > HOLD_TIMEOUT {
+        *guard = None;
+        return;
+    }
+    let dt = now.duration_since(h.last).as_secs_f32().min(0.2);
+    h.last = now;
+    let mm = hold_speed(now.duration_since(h.since).as_secs_f32()) * dt + h.carry;
+    let whole = mm.floor();
+    h.carry = mm - whole;
+    nudge_mm(h.dir * whole as i32);
+    let t = target_mm();
+    if t == MIN_MM || t == MAX_MM {
+        *guard = None;
+    }
 }
 /// True while the VR session thread holds a Mover (SteamVR connected).
 pub fn connected() -> bool {
@@ -131,6 +188,7 @@ impl Mover {
 
     /// Apply TARGET if it changed. Cheap no-op otherwise; call every loop tick.
     pub fn tick(&mut self) {
+        advance_hold(Instant::now());
         let target = target_mm();
         if target == self.applied {
             return;
@@ -174,7 +232,7 @@ impl Mover {
             let _ = fs::remove_file(origin_path());
             set_status("Floor at original height");
         } else {
-            set_status(format!("Raised {:+.1} cm", target as f32 / 10.0));
+            set_status(format!("{} {}", if target > 0 { "Raised" } else { "Lowered" }, format_offset(target.abs())));
         }
     }
 }
@@ -186,5 +244,35 @@ impl Drop for Mover {
         self.tick();
         CONNECTED.store(false, Ordering::Relaxed);
         APPLIED_MM.store(0, Ordering::Relaxed);
+    }
+}
+
+/// "35 cm", "1.25 m" — for the UI and status line.
+pub fn format_offset(mm: i32) -> String {
+    let a = mm.abs();
+    let sign = if mm < 0 { "−" } else if mm > 0 { "+" } else { "" };
+    if a >= 1000 {
+        format!("{sign}{:.2} m", a as f32 / 1000.0)
+    } else {
+        format!("{sign}{:.1} cm", a as f32 / 10.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_speeds_up_and_caps() {
+        assert_eq!(hold_speed(0.0), HOLD_START_MM_S);
+        assert!(hold_speed(1.0) > hold_speed(0.5));
+        assert_eq!(hold_speed(60.0), HOLD_MAX_MM_S);
+    }
+
+    #[test]
+    fn offsets_read_well() {
+        assert_eq!(format_offset(0), "0.0 cm");
+        assert_eq!(format_offset(-55), "−5.5 cm");
+        assert_eq!(format_offset(12_340), "+12.34 m");
     }
 }

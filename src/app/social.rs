@@ -296,6 +296,16 @@ impl AppMonitor {
     }
 
     pub(super) fn vrchat_page(&mut self, ui: &mut egui::Ui) {
+        // Dev aid: CHOCOLA_OPEN_PROFILE=<name> opens that friend's profile once.
+        if let Some(want) = std::env::var("CHOCOLA_OPEN_PROFILE").ok().filter(|_| self.social.profile.is_none()) {
+            let key = egui::Id::new("dev_open_profile_done");
+            if !ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+                if let Some(f) = self.vrchat_vrc_friends.iter().find(|f| f.display_name.eq_ignore_ascii_case(&want)).cloned() {
+                    ui.data_mut(|d| d.insert_temp(key, true));
+                    self.open_profile(&f.id, &f.display_name);
+                }
+            }
+        }
         if !self.vrchat_vrc_logged_in {
             page_header(ui, MenuSection::VRChat, "Friends, activity and your presence.");
             self.vrchat_login(ui);
@@ -734,7 +744,9 @@ impl AppMonitor {
                 let sub = if u.status_description.is_empty() { trust.to_string() } else { format!("{trust}  ·  {}", u.status_description) };
                 paint_line(ui, egui::pos2(x, cy + 10.0), &sub, 12.0, t().text_muted, rect.width() - 240.0);
                 let btn = egui::Rect::from_min_size(egui::pos2(rect.right() - 130.0, cy - 15.0), egui::vec2(120.0, 30.0));
-                let state = if u.is_friend {
+                let state = if u.display_name == self.vrchat_vrc_display_name {
+                    Some("You")
+                } else if u.is_friend {
                     Some("Friends")
                 } else if self.social.requested.contains(&u.id) {
                     Some("Requested")
@@ -1028,7 +1040,13 @@ impl AppMonitor {
                     .fill(t().bg)
                     .rounding(egui::Rounding::same(18.0))
                     .inner_margin(egui::Margin::same(0.0))
-                    .stroke(egui::Stroke::new(1.0, t().border)),
+                    .stroke(egui::Stroke::new(1.0, t().border))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 16.0),
+                        blur: 48.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(140),
+                    }),
             )
             .show(ctx, |ui| {
                 ui.set_width(w);
@@ -1050,19 +1068,19 @@ impl AppMonitor {
         let preview = self.social.profile.as_ref().map(|p| p.preview_name.clone()).unwrap_or_default();
         let friend = self.find_friend(user_id).cloned();
 
-        // Banner: current avatar image, with the profile picture over its edge.
-        let banner_h = 132.0;
+        // Banner (their VRChat profile banner), with the profile picture over its edge.
+        let banner_h = 150.0;
         let (banner, _) = ui.allocate_exact_size(egui::vec2(w, banner_h), egui::Sense::hover());
         let rounding = egui::Rounding { nw: 18.0, ne: 18.0, sw: 0.0, se: 0.0 };
-        // Banner: their current avatar, else their profile picture.
-        let avatar_tex = detail.as_ref().and_then(|d| {
-            if d.avatar_image_url.is_empty() {
-                let url = d.profile_image_url().to_string();
-                self.image(&format!("profile_{}", d.id), &url)
-            } else {
-                let url = d.avatar_image_url.clone();
-                self.image(&format!("avatar_img_{}", d.id), &url)
-            }
+        // Their chosen banner image, else their avatar picture; fetched large so it stays sharp.
+        let banner_color = detail
+            .as_ref()
+            .filter(|d| d.banner_type == "color")
+            .and_then(|d| u32::from_str_radix(d.banner_color.trim_start_matches('#'), 16).ok())
+            .map(|c| egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+        let avatar_tex = detail.as_ref().filter(|_| banner_color.is_none()).and_then(|d| {
+            let url = if d.banner_url.is_empty() { d.avatar_image_url.clone() } else { d.banner_url.clone() };
+            self.image(&format!("avatar_img_{}", d.id), &url)
         });
         match &avatar_tex {
             Some(tex) => {
@@ -1070,12 +1088,21 @@ impl AppMonitor {
                 let v = (banner.height() / banner.width()) * (tw / th);
                 let mut s = egui::epaint::RectShape::filled(banner, rounding, egui::Color32::WHITE);
                 s.fill_texture_id = tex.id();
-                s.uv = egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - v.min(1.0)) * 0.35), egui::pos2(1.0, (1.0 - v.min(1.0)) * 0.35 + v.min(1.0)));
+                // Custom banners are composed for a centred crop; avatar shots
+                // keep the face, which sits in the upper third.
+                let bias = if detail.as_ref().map_or(false, |d| !d.banner_url.is_empty()) { 0.5 } else { 0.3 };
+                let v = v.min(1.0);
+                s.uv = egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - v) * bias), egui::pos2(1.0, (1.0 - v) * bias + v));
                 ui.painter().add(s);
                 ui.painter().rect_filled(banner, rounding, t().bg.gamma_multiply(0.35));
             }
             None => {
-                ui.painter().rect_filled(banner, rounding, mix(t().bg, t().accent, 0.25));
+                // Colour banner (or nothing yet): tinted fill with a soft glow.
+                let base = banner_color.map_or(mix(t().bg, t().accent, 0.18), |c| mix(t().bg, c, 0.75));
+                ui.painter().rect_filled(banner, rounding, base);
+                let glow = ui.painter().with_clip_rect(banner);
+                glow.circle_filled(banner.right_top() + egui::vec2(-120.0, 10.0), 140.0, t().accent.gamma_multiply(0.10));
+                glow.circle_filled(banner.left_bottom() + egui::vec2(200.0, 0.0), 110.0, t().accent_light.gamma_multiply(0.07));
             }
         }
         // Close button.
@@ -1097,9 +1124,9 @@ impl AppMonitor {
         let name = detail.as_ref().map(|d| d.display_name.clone()).unwrap_or(preview);
         avatar(ui, pic_c, 48.0, pic_tex.as_ref(), &initial_of(&name), Some(status_color_for(&status)));
 
-        egui::Frame::none().inner_margin(egui::Margin { left: 24.0, right: 24.0, top: 8.0, bottom: 18.0 }).show(ui, |ui| {
+        egui::Frame::none().inner_margin(egui::Margin { left: 24.0, right: 24.0, top: 10.0, bottom: 18.0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_space(112.0);
+                ui.add_space(116.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&name).size(22.0).strong().color(t().text));
@@ -1155,6 +1182,28 @@ impl AppMonitor {
                     pill(ui, rel, c);
                 }
             });
+            // VRChat profile badges (the icons shown on their profile).
+            let badges: Vec<_> = d.badges.iter().filter(|b| !b.badge_image_url.is_empty()).cloned().collect();
+            if !badges.is_empty() {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    for b in &badges {
+                        let tex = self.image(&format!("badge_{}", b.badge_id), &b.badge_image_url);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 10.0, mix(t().card, t().text, 0.06));
+                        if let Some(tex) = &tex {
+                            egui::Image::new(tex).rounding(egui::Rounding::same(8.0)).paint_at(ui, rect.shrink(3.0));
+                        }
+                        let tip = if b.badge_description.is_empty() {
+                            b.badge_name.clone()
+                        } else {
+                            format!("{}\n{}", b.badge_name, b.badge_description)
+                        };
+                        resp.on_hover_text(tip);
+                    }
+                });
+            }
             ui.add_space(12.0);
             self.profile_actions(ui, &d, actions);
             ui.add_space(12.0);
