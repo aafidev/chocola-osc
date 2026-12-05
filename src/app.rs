@@ -186,6 +186,10 @@ pub struct AppMonitor {
     /// Last presence sent to Discord, and when.
     rpc_sent: Option<(crate::rich_presence::Presence, Instant)>,
     rpc_show_private: bool,
+    /// Pop-out mini player window, and where it was left.
+    mini_open: bool,
+    mini_pos: Option<egui::Pos2>,
+    mini_pos_dirty: bool,
 
     // VRCX-style presence (from the VRChat API — single source of truth)
     /// "active" (in game) | "online" (website) | "offline"
@@ -670,6 +674,9 @@ impl Default for AppMonitor {
             vrchat_instance_users: None,
             rpc_sent: None,
             rpc_show_private: crate::rich_presence::load_show_private(),
+            mini_open: load_mini_player().0,
+            mini_pos: load_mini_player().1,
+            mini_pos_dirty: false,
 
             vrchat_user_state: String::new(),
             vrchat_status: String::new(),
@@ -974,6 +981,7 @@ impl eframe::App for AppMonitor {
         }
 
         self.tick_live_chatbox();
+        self.mini_player(ctx);
 
         // ── Top panel ─────────────────────────────────────────────────────────
         egui::TopBottomPanel::top("top_panel")
@@ -2341,6 +2349,50 @@ fn playspace_page(ui: &mut egui::Ui) {
 }
 
 // ── Page header + small shared pieces ─────────────────────────────────────────
+#[derive(Clone, Copy, PartialEq)]
+enum CompactAction {
+    None,
+    PopOut,
+    Close,
+    OpenApp,
+}
+
+fn mini_icon(ui: &mut egui::Ui, icon: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), 13.0, mix(t().card, t().text, 0.10));
+    }
+    let c = if resp.hovered() { t().text } else { t().text_muted };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), c);
+    resp
+}
+
+fn text_w(ui: &egui::Ui, s: &str, size: f32) -> f32 {
+    ui.fonts(|f| f.layout_no_wrap(s.to_string(), egui::FontId::monospace(size), egui::Color32::WHITE).size().x)
+}
+
+const MINI_FILE: &str = "mini_player.txt";
+
+/// "open x y" — whether the mini player was open, and where.
+fn load_mini_player() -> (bool, Option<egui::Pos2>) {
+    let Ok(s) = std::fs::read_to_string(crate::secrets::app_dir().join(MINI_FILE)) else { return (false, None) };
+    let mut it = s.split_whitespace();
+    let open = it.next() == Some("1");
+    let pos = match (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse().ok())) {
+        (Some(x), Some(y)) => Some(egui::pos2(x, y)),
+        _ => None,
+    };
+    (open, pos)
+}
+
+fn save_mini_player(open: bool, pos: Option<egui::Pos2>) {
+    let dir = crate::secrets::app_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let p = pos.map_or(String::new(), |p| format!(" {:.0} {:.0}", p.x, p.y));
+    let _ = std::fs::write(dir.join(MINI_FILE), format!("{}{}", if open { 1 } else { 0 }, p));
+}
+
 fn page_header(ui: &mut egui::Ui, section: MenuSection, blurb: &str) {
     ui.label(section_heading(section.title()));
     ui.add_space(2.0);
@@ -3001,9 +3053,14 @@ impl AppMonitor {
         let w = ui.available_width();
         if w >= 640.0 {
             // Player across the top (never scrolls); library below, with the
-            // chatbox in a side column when there's room.
-            let art = (ui.available_height() * 0.24).clamp(120.0, 176.0);
-            self.player_hero(ui, &np, art);
+            // chatbox in a side column when there's room. Short windows get
+            // the slim player so the library keeps most of the height.
+            if ui.available_height() < 560.0 {
+                self.player_slim_card(ui, &np);
+            } else {
+                let art = (ui.available_height() * 0.24).clamp(120.0, 176.0);
+                self.player_hero(ui, &np, art);
+            }
             ui.add_space(16.0);
             if w >= 940.0 {
                 let h = ui.available_height();
@@ -3109,7 +3166,24 @@ impl AppMonitor {
         // Streams/videos without a length get no bar, just elapsed time.
         let seek = if dur > 0.0 { seek_bar(ui, frac, &mut self.seek_drag, true) } else { None };
         if let Some(f) = seek {
-            let secs = f as f64 * dur;
+            self.seek_to(n, f as f64 * dur);
+        }
+        let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
+        ui.horizontal(|ui| {
+            let small = |s: String| egui::RichText::new(s).size(12.0).monospace().color(t().text_muted);
+            ui.label(small(fmt_secs_short(shown)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if dur > 0.0 {
+                    ui.label(small(fmt_secs_short(dur)));
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn seek_to(&mut self, n: &crate::player::NowPlaying, secs: f64) {
+        let tr = &n.track;
+        {
             crate::player::send(n.source, crate::player::Cmd::Seek(secs), tr.playing);
             // Show the new position right away instead of waiting for a poll.
             match n.source {
@@ -3128,18 +3202,6 @@ impl AppMonitor {
                 }
             }
         }
-        let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
-        ui.horizontal(|ui| {
-            let small = |s: String| egui::RichText::new(s).size(12.0).monospace().color(t().text_muted);
-            ui.label(small(fmt_secs_short(shown)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if dur > 0.0 {
-                    ui.label(small(fmt_secs_short(dur)));
-                }
-            });
-        });
-        ui.add_space(6.0);
-
     }
 
     fn player_transport(&mut self, ui: &mut egui::Ui, n: &crate::player::NowPlaying, center: bool) {
@@ -3240,6 +3302,13 @@ impl AppMonitor {
                                 .strong()
                                 .color(if tr.playing { t().accent } else { t().text_muted }),
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if self.mini_open { "\u{F05AD}  Close mini player" } else { "\u{F03CC}  Mini player" };
+                            if ui.small_button(label).on_hover_text("A small always-on-top player you can drag anywhere").clicked() {
+                                let open = !self.mini_open;
+                                self.set_mini(open);
+                            }
+                        });
                         if let Some((service, url)) = &n.link {
                             if service != &n.app {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3281,6 +3350,20 @@ impl AppMonitor {
         self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
     }
 
+    /// The slim player in a card with the cover-tinted backdrop.
+    fn player_slim_card(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>) {
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let inner = egui::Frame::none().inner_margin(egui::Margin::symmetric(16.0, 14.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.player_compact(ui, np, false)
+        });
+        self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
+        if inner.inner == CompactAction::PopOut {
+            let open = !self.mini_open;
+            self.set_mini(open);
+        }
+    }
+
     /// One-line chatbox control for layouts without a side column.
     fn chatbox_strip(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>) {
         card_frame().inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
@@ -3304,6 +3387,165 @@ impl AppMonitor {
                 });
             });
         });
+    }
+
+    /// Slim one-row player: cover, title/artist with a thin seek bar, and
+    /// transport. Used on short windows and in the mini player (`mini` adds
+    /// "back to Chocola" and close buttons).
+    fn player_compact(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, mini: bool) -> CompactAction {
+        let mut action = CompactAction::None;
+        let art = 64.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let tex = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| a.tex.clone());
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(art), egui::Sense::hover());
+            paint_cover(ui.painter(), rect, tex.as_ref(), 10.0);
+
+            let side_w = 28.0 + 14.0;
+            let transport_w = 2.0 * 34.0 + 48.0 + 2.0 * 8.0;
+            let mid_w = (ui.available_width() - transport_w - side_w - 14.0).max(80.0);
+            ui.allocate_ui_with_layout(egui::vec2(mid_w, art), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(mid_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let Some(n) = np else {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("Nothing playing").size(15.0).strong().color(t().text));
+                    ui.label(label_dim("Play something in any music app."));
+                    return;
+                };
+                let tr = &n.track;
+                ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(15.0).strong().color(t().text)).truncate(true));
+                let dur = tr.duration_s;
+                let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
+                let time = if dur > 0.0 {
+                    format!("{} / {}", fmt_secs_short(shown), fmt_secs_short(dur))
+                } else {
+                    fmt_secs_short(shown)
+                };
+                ui.horizontal(|ui| {
+                    let tw = text_w(ui, &time, 11.5) + 4.0;
+                    ui.add_sized(
+                        [ui.available_width() - tw - 8.0, 16.0],
+                        egui::Label::new(egui::RichText::new(if mini { tr.artist.clone() } else { format!("{}  ·  {}", tr.artist, n.app) }).size(12.0).color(t().text_dim)).truncate(true),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(time).size(11.5).monospace().color(t().text_muted));
+                    });
+                });
+                ui.add_space(4.0);
+                if dur > 0.0 {
+                    let frac = (tr.position_s / dur) as f32;
+                    if let Some(f) = seek_bar(ui, frac, &mut self.seek_drag, true) {
+                        self.seek_to(n, f as f64 * dur);
+                    }
+                }
+            });
+
+            ui.allocate_ui_with_layout(egui::vec2(transport_w, art), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let Some(n) = np else { return };
+                let tr = &n.track;
+                let mut cmd = None;
+                if round_button(ui, ICON_PREV, 17.0, false).on_hover_text("Previous").clicked() {
+                    cmd = Some(crate::player::Cmd::Prev);
+                }
+                if round_button(ui, if tr.playing { ICON_PAUSE } else { ICON_PLAY }, 24.0, true).clicked() {
+                    cmd = Some(crate::player::Cmd::TogglePlay);
+                }
+                if round_button(ui, ICON_NEXT, 17.0, false).on_hover_text("Next").clicked() {
+                    cmd = Some(crate::player::Cmd::Next);
+                }
+                if let Some(cmd) = cmd {
+                    crate::player::send(n.source, cmd, tr.playing);
+                }
+            });
+
+            if mini {
+                ui.allocate_ui_with_layout(egui::vec2(28.0, art), egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    if mini_icon(ui, "\u{F0156}").on_hover_text("Close mini player").clicked() {
+                        action = CompactAction::Close;
+                    }
+                    if mini_icon(ui, "\u{F0293}").on_hover_text("Back to Chocola").clicked() {
+                        action = CompactAction::OpenApp;
+                    }
+                });
+            } else if mini_icon(ui, "\u{F03CC}").on_hover_text("Pop out a mini player").clicked() {
+                action = CompactAction::PopOut;
+            }
+        });
+        action
+    }
+
+    /// Always-on-top mini player window you can drag anywhere (its own OS
+    /// window, so it stays when Chocola is minimised).
+    fn mini_player(&mut self, ctx: &egui::Context) {
+        if !self.mini_open {
+            return;
+        }
+        let np = self.now_playing();
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Chocola · Now playing")
+            .with_inner_size([480.0, 92.0])
+            .with_resizable(true)
+            .with_min_inner_size([300.0, 92.0])
+            .with_max_inner_size([900.0, 92.0])
+            .with_decorations(false)
+            .with_always_on_top();
+        if let Some(pos) = self.mini_pos {
+            builder = builder.with_position(pos);
+        }
+        let mut action = CompactAction::None;
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("chocola_mini_player"), builder, |ctx, _class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                action = CompactAction::Close;
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(t().card)
+                        .stroke(egui::Stroke::new(1.0, t().border))
+                        .inner_margin(egui::Margin::same(14.0)),
+                )
+                .show(ctx, |ui| {
+                    // Drag the window by any empty spot.
+                    let bg = ui.interact(ui.max_rect().expand(14.0), egui::Id::new("mini_drag"), egui::Sense::click_and_drag());
+                    if bg.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    let a = self.player_compact(ui, &np, true);
+                    if !matches!(a, CompactAction::None) {
+                        action = a;
+                    }
+                });
+            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                if self.mini_pos != Some(r.min) {
+                    self.mini_pos = Some(r.min);
+                    self.mini_pos_dirty = true;
+                }
+            }
+            if np.as_ref().map_or(false, |n| n.track.playing) || self.seek_drag.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        });
+        if self.mini_pos_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.mini_pos_dirty = false;
+            save_mini_player(self.mini_open, self.mini_pos);
+        }
+        match action {
+            CompactAction::Close => self.set_mini(false),
+            CompactAction::OpenApp => {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                self.selected_section = MenuSection::Music;
+            }
+            _ => {}
+        }
+    }
+
+    fn set_mini(&mut self, open: bool) {
+        self.mini_open = open;
+        save_mini_player(open, self.mini_pos);
     }
 
     /// The one chatbox sender for music (Spotify or any app), using the
