@@ -10,7 +10,6 @@ use eframe::egui;
 use super::*;
 use crate::loopback::{self, State};
 
-const AUTO_LABEL: &str = "Auto — what's playing";
 /// Status colours, darker on light themes so they stay readable on white.
 fn live() -> egui::Color32 {
     if t().is_light() { egui::Color32::from_rgb(30, 140, 70) } else { egui::Color32::from_rgb(80, 200, 120) }
@@ -41,9 +40,10 @@ pub(super) fn page(ui: &mut egui::Ui) {
     });
 }
 
-/// On/off, status, live spectrum and output level.
+/// On/off, status, live spectrum, output level, and the fix when it's quiet.
 fn hero(ui: &mut egui::Ui) {
     let st = loopback::status();
+    let th = t();
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -53,125 +53,216 @@ fn hero(ui: &mut egui::Ui) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = match st.state {
-                    State::Live => ("Live", live()),
-                    State::Silent => ("Silent", warn()),
-                    State::Error => ("Error", bad()),
-                    State::Off => ("Off", t().text_muted),
+                    State::Live => ("●  Live", live()),
+                    State::Silent => ("●  No signal", warn()),
+                    State::Error => ("●  Error", bad()),
+                    State::Off => ("Off", th.text_muted),
                 };
                 pill(ui, text, color);
             });
         });
+        ui.add_space(16.0);
+        spectrum(ui, &loopback::spectrum(), st.state);
         ui.add_space(14.0);
-        spectrum(ui, &loopback::spectrum(), st.state != State::Off);
-        ui.add_space(10.0);
 
+        // Source on the left, big output level on the right.
         let level = loopback::current_level();
         ui.horizontal(|ui| {
-            let src = if st.source.is_empty() { "—".to_string() } else { format!("Listening to {}", st.source) };
-            ui.scope(|ui| {
-                ui.set_max_width(ui.available_width() - 110.0);
-                ui.add(egui::Label::new(label_dim(src)).truncate(true));
+            ui.vertical(|ui| {
+                ui.label(overline("LISTENING TO"));
+                ui.add_space(2.0);
+                let src = if st.source.is_empty() { "Nothing yet".to_string() } else { st.source.clone() };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 120.0).max(80.0));
+                    let text = egui::RichText::new(format!("{}  {}", MenuSection::ShaderAudio.icon(), src)).size(15.0).color(th.text);
+                    ui.add(egui::Label::new(text).truncate(true));
+                });
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{:.0}%", level * 100.0)).monospace().color(t().text_dim));
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 ui.label(overline("OUTPUT"));
+                ui.label(
+                    egui::RichText::new(format!("{:.0}%", level * 100.0))
+                        .size(22.0)
+                        .strong()
+                        .color(if st.state == State::Live { th.text } else { th.text_muted }),
+                );
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         progress_line(ui, level);
 
-        if st.state != State::Live && !st.detail.is_empty() {
-            ui.add_space(10.0);
-            let color = match st.state {
-                State::Error => bad(),
-                State::Silent => warn(),
-                _ => t().text_dim,
-            };
-            ui.label(egui::RichText::new(st.detail).size(13.0).color(color));
+        if matches!(st.state, State::Silent | State::Error) && !st.detail.is_empty() {
+            ui.add_space(14.0);
+            callout(ui, &st);
         }
     });
 }
 
-/// 32 log-spaced bars filling the card width.
-fn spectrum(ui: &mut egui::Ui, bins: &[f32; 32], on: bool) {
+/// Tinted strip that says what's wrong and offers the fix as a button.
+fn callout(ui: &mut egui::Ui, st: &loopback::Status) {
+    let color = if st.state == State::Error { bad() } else { warn() };
+    let on_device = !loopback::get_device_id().is_empty();
+    egui::Frame::none()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .rounding(10.0)
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("\u{F0026}").size(18.0).color(color));
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if on_device {
+                        let btn = egui::Button::new(egui::RichText::new("Use Auto").strong().color(t().chrome))
+                            .fill(t().accent)
+                            .rounding(8.0)
+                            .min_size(egui::vec2(96.0, 30.0));
+                        if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            loopback::set_device_id("");
+                        }
+                        ui.add_space(8.0);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&st.detail).size(13.0).color(t().text)).wrap(true));
+                    });
+                });
+            });
+        });
+}
+
+/// Mirrored bars around a centre line with a soft reflection. With no
+/// signal the bars breathe gently so the card never looks dead.
+fn spectrum(ui: &mut egui::Ui, bins: &[f32; 32], state: State) {
     let th = t();
-    let h = 80.0;
+    let h = 88.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    let gap = 3.0;
+    let time = ui.input(|i| i.time) as f32;
+    let idle = bins.iter().all(|v| *v < 0.02);
+    let gap = 4.0;
     let n = bins.len() as f32;
-    let bar_w = ((rect.width() - gap * (n - 1.0)) / n).max(1.0);
+    let bar_w = ((rect.width() - gap * (n - 1.0)) / n).max(2.0);
+    let mid = rect.top() + h * 0.62;
+    let up = mid - rect.top();
+    let down = rect.bottom() - mid;
     for (i, &v) in bins.iter().enumerate() {
-        let v = if on { v.clamp(0.0, 1.0) } else { 0.0 };
-        let bh = (v * h).max(3.0);
+        let (v, color) = match state {
+            State::Off => (0.04, th.border),
+            _ if idle => {
+                // A slow wave travelling across a bell-shaped envelope.
+                let envelope = (std::f32::consts::PI * (i as f32 + 0.5) / n).sin();
+                let wave = 0.5 + 0.5 * (time * 2.2 - i as f32 * 0.35).sin();
+                (0.06 + 0.26 * envelope * wave, th.accent.gamma_multiply(0.4))
+            }
+            _ => {
+                let v = v.clamp(0.0, 1.0);
+                (v.max(0.04), mix(th.accent, th.accent_light, v))
+            }
+        };
         let x = rect.left() + i as f32 * (bar_w + gap);
-        let bar = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - bh), egui::pos2(x + bar_w, rect.bottom()));
-        let color = if on { mix(th.accent, th.accent_light, v) } else { th.border };
-        painter.rect_filled(bar, (bar_w / 2.0).min(3.0), color);
-    }
-    if bins.iter().all(|v| *v < 0.02) {
-        let msg = if on { "Waiting for audio…" } else { "Off" };
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(13.0), th.text_muted);
+        let r = (bar_w / 2.0).min(4.0);
+        let top = egui::Rect::from_min_max(egui::pos2(x, mid - v * up), egui::pos2(x + bar_w, mid - 1.0));
+        painter.rect_filled(top, r, color);
+        let reflection = egui::Rect::from_min_max(egui::pos2(x, mid + 1.0), egui::pos2(x + bar_w, mid + 1.0 + v * down * 0.8));
+        painter.rect_filled(reflection, r, color.gamma_multiply(0.22));
     }
 }
 
-/// Where audio comes from.
+/// One choice in a radio-style list of large tiles.
+fn option_tile(ui: &mut egui::Ui, selected: bool, title: &str, subtitle: &str) -> egui::Response {
+    let th = t();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover = ease(ui, resp.id.with("hover"), if resp.hovered() { 1.0 } else { 0.0 });
+    let painter = ui.painter_at(rect);
+    let fill = if selected { th.accent.gamma_multiply(0.14) } else { mix(th.card, th.border, 0.25 + hover * 0.35) };
+    let stroke = if selected { th.accent } else { th.border };
+    painter.rect(rect.shrink(0.5), 10.0, fill, egui::Stroke::new(if selected { 1.5 } else { 1.0 }, stroke));
+    // Radio dot.
+    let c = egui::pos2(rect.left() + 22.0, rect.center().y);
+    painter.circle_stroke(c, 8.0, egui::Stroke::new(1.5, if selected { th.accent } else { th.text_muted }));
+    if selected {
+        painter.circle_filled(c, 4.5, th.accent);
+    }
+    let x = rect.left() + 42.0;
+    painter.text(egui::pos2(x, rect.center().y - 9.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.5), th.text);
+    painter.text(egui::pos2(x, rect.center().y + 10.0), egui::Align2::LEFT_CENTER, subtitle, egui::FontId::proportional(12.5), th.text_dim);
+    resp
+}
+
+/// Where audio comes from: Auto, or one specific device.
 fn source(ui: &mut egui::Ui) {
     ui.label(overline("SOURCE"));
     ui.add_space(8.0);
     let current = loopback::get_device_id();
-    let devices = loopback::devices();
-    let device_label = |d: &loopback::AudioDevice| {
-        if d.is_default { format!("{}  ·  default", d.name) } else { d.name.clone() }
-    };
-    let selected = if current.is_empty() {
-        AUTO_LABEL.to_string()
-    } else {
-        devices.iter().find(|d| d.id == current).map(device_label).unwrap_or_else(|| "Unplugged device (using Auto)".into())
-    };
+    // "Pick a device" stays open while choosing, before any device is set.
+    let manual_id = egui::Id::new("shader_source_manual");
+    let mut manual = !current.is_empty() || ui.data(|d| d.get_temp(manual_id).unwrap_or(false));
 
-    let mut pick = current.clone();
-    // ComboBox width excludes the button's own padding.
-    let width = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
-    egui::ComboBox::from_id_source("shader_source")
-        .width(width)
-        .selected_text(selected)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut pick, String::new(), AUTO_LABEL);
-            for (header, capture) in [("OUTPUTS", false), ("RECORDING DEVICES", true)] {
-                ui.add_space(6.0);
-                ui.label(overline(header));
-                for d in devices.iter().filter(|d| d.capture == capture) {
-                    ui.selectable_value(&mut pick, d.id.clone(), device_label(d));
-                }
-            }
-        });
-    if pick != current {
-        loopback::set_device_id(&pick);
+    if option_tile(ui, !manual, "Auto", "Follows whatever app is playing music").clicked() {
+        manual = false;
+        if !current.is_empty() {
+            loopback::set_device_id("");
+        }
     }
+    ui.add_space(6.0);
+    if option_tile(ui, manual, "A specific device", "An output or a recording device").clicked() {
+        manual = true;
+    }
+    ui.data_mut(|d| d.insert_temp(manual_id, manual));
 
-    ui.add_space(8.0);
-    let explain = if current.is_empty() {
-        "Follows the app that's playing music — Spotify, your browser, anything — on any output, Voicemeeter included."
-    } else if current.starts_with("C:") {
-        "Listens to this recording device directly. Use it for a Voicemeeter Out bus that carries only music."
-    } else {
-        "Everything playing on this output, games and calls included."
-    };
-    ui.label(egui::RichText::new(explain).size(13.0).color(t().text_dim));
+    if manual {
+        ui.add_space(10.0);
+        let devices = loopback::devices();
+        let device_label = |d: &loopback::AudioDevice| {
+            if d.is_default { format!("{}  ·  default", d.name) } else { d.name.clone() }
+        };
+        let selected = if current.is_empty() {
+            "Choose a device…".to_string()
+        } else {
+            devices.iter().find(|d| d.id == current).map(device_label).unwrap_or_else(|| "Unplugged — using Auto".into())
+        };
+        let mut pick = current.clone();
+        // ComboBox width excludes the button's own padding.
+        let width = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+        egui::ComboBox::from_id_source("shader_source")
+            .width(width)
+            .height(360.0)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (header, capture) in [("OUTPUTS", false), ("RECORDING DEVICES", true)] {
+                    ui.add_space(6.0);
+                    ui.label(overline(header));
+                    for d in devices.iter().filter(|d| d.capture == capture) {
+                        ui.selectable_value(&mut pick, d.id.clone(), device_label(d));
+                    }
+                }
+            });
+        if pick != current {
+            loopback::set_device_id(&pick);
+        }
+        ui.add_space(6.0);
+        let explain = if current.starts_with("C:") {
+            "Recording devices are heard directly — handy for a Voicemeeter Out bus that carries only music."
+        } else {
+            "Outputs include everything playing on them — games and calls too."
+        };
+        ui.label(egui::RichText::new(explain).size(12.5).color(t().text_dim));
+    }
 }
 
 /// Whether VRChat is receiving, and how to set the avatar up.
 fn vrchat(ui: &mut egui::Ui) {
     ui.label(overline("VRCHAT"));
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     let echo = loopback::feedback_recent(4000);
-    ui.horizontal(|ui| {
-        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-        ui.painter().circle_filled(dot.center(), 4.5, if echo { live() } else { t().text_muted });
-        ui.label(egui::RichText::new(if echo { "Avatar is receiving" } else { "Not receiving" }).strong().color(t().text));
-    });
-    ui.add_space(4.0);
+    if echo {
+        pill(ui, "●  Avatar is receiving", live());
+    } else {
+        pill(ui, "●  Not connected", t().text_muted);
+    }
+    ui.add_space(8.0);
     if echo {
         ui.horizontal_wrapped(|ui| {
             for key in ["ChocolaAmp", "Bass", "LowMid", "HighMid", "Treble"] {
@@ -314,13 +405,16 @@ fn slider_row(ui: &mut egui::Ui, label: &str, tip: &str, slider: egui::Slider, m
         ui.spacing_mut().slider_width = (ui.available_width() - 84.0 - meter_w).max(60.0);
         let changed = ui.add(slider).on_hover_text(tip).changed();
         if let Some(v) = meter {
+            // Live meter of what this band sends; hidden while nothing plays.
             let (r, resp) = ui.allocate_exact_size(egui::vec2(36.0, 8.0), egui::Sense::hover());
-            resp.on_hover_text("What this band is sending right now");
-            let painter = ui.painter_at(r);
-            painter.rect_filled(r, 4.0, t().accent.gamma_multiply(0.22));
-            let mut fill = r;
-            fill.set_width(r.width() * v.clamp(0.0, 1.0));
-            painter.rect_filled(fill, 3.0, t().accent);
+            if v > 0.005 {
+                resp.on_hover_text("What this band is sending right now");
+                let painter = ui.painter_at(r);
+                painter.rect_filled(r, 4.0, t().accent.gamma_multiply(0.22));
+                let mut fill = r;
+                fill.set_width(r.width() * v.clamp(0.0, 1.0));
+                painter.rect_filled(fill, 3.0, t().accent);
+            }
         }
         changed
     })
