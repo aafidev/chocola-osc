@@ -217,16 +217,6 @@ fn initial_of(name: &str) -> String {
     name.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".into())
 }
 
-/// Small rounded label, e.g. a trust rank or feed type.
-fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
-    let font = egui::FontId::proportional(11.5);
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, color));
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    resp
-}
-
 /// Paint a pill at a position (for painter-drawn rows). Returns its width.
 fn paint_pill(ui: &egui::Ui, left_center: egui::Pos2, text: &str, color: egui::Color32) -> f32 {
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), color));

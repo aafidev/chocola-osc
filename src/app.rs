@@ -19,6 +19,7 @@ use open;
 use rfd::FileDialog;
 use std::path::PathBuf;
 
+mod shader_audio;
 mod social;
 
 
@@ -567,6 +568,16 @@ fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
     resp
 }
 
+/// Small rounded label, e.g. a trust rank or feed type.
+fn pill(ui: &mut egui::Ui, text: &str, color: egui::Color32) -> egui::Response {
+    let font = egui::FontId::proportional(11.5);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, color));
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.16));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
+}
+
 fn overline(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into()).size(10.0).color(t().text_muted)
 }
@@ -714,6 +725,7 @@ impl Default for AppMonitor {
                 Ok("vrchat") => MenuSection::VRChat,
                 Ok("playspace") => MenuSection::Playspace,
                 Ok("music") => MenuSection::Music,
+                Ok("shader") => MenuSection::ShaderAudio,
                 _ => MenuSection::Home,
             },
 
@@ -1237,288 +1249,7 @@ impl eframe::App for AppMonitor {
                     MenuSection::Home => self.home_page(ui),
                     MenuSection::Settings => self.settings_page(ui),
 
-                    // ── Shader Audio ─────────────────────────────────────────
-                    MenuSection::ShaderAudio => {
-                        ui.label(section_heading(MenuSection::ShaderAudio.title()));
-                        ui.add_space(2.0);
-                        ui.label(label_dim("Captures desktop audio (Spotify, YouTube, games) and drives your avatar's shader over OSC."));
-                        ui.add_space(10.0);
-
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("CAPTURE"));
-                                    ui.add_space(4.0);
-                                    let mut on = crate::loopback::ENABLED.load(std::sync::atomic::Ordering::Relaxed);
-                                    if switch(ui, &mut on, "Send desktop audio to avatar").changed() {
-                                        crate::loopback::set_enabled(on);
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.label(label_dim(crate::loopback::ui_status()));
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("AUDIO DEVICE"));
-                                    ui.add_space(4.0);
-                                    let current_id = crate::loopback::get_device_id();
-                                    let devices = crate::loopback::enumerate_devices();
-                                    let mut selected = 0usize;
-                                    let labels: Vec<String> = devices.iter().enumerate().map(|(i, d)| {
-                                        if d.is_default { selected = i; }
-                                        let marker = if d.is_default { " (default)" } else { "" };
-                                        let kind = if d.capture { "  ·  mix" } else { "  ·  out" };
-                                        format!("{}{}{}", d.name, marker, kind)
-                                    }).collect();
-                                    if labels.is_empty() {
-                                        ui.label(label_dim("No audio devices found"));
-                                    } else {
-                                        if !current_id.is_empty() {
-                                            for (i, d) in devices.iter().enumerate() {
-                                                if d.id == current_id { selected = i; break; }
-                                            }
-                                        }
-                                        let mut choice = selected;
-                                        egui::ComboBox::from_id_source("audio_device_combo")
-                                            .selected_text(labels.get(choice).map(|s| s.as_str()).unwrap_or("Default"))
-                                            .show_ui(ui, |ui| {
-                                                for (i, label) in labels.iter().enumerate() {
-                                                    ui.selectable_value(&mut choice, i, label);
-                                                }
-                                            });
-                                        if choice != selected {
-                                            if let Some(d) = devices.get(choice) {
-                                                crate::loopback::set_device_id(&d.id);
-                                            }
-                                        }
-                                        ui.add_space(4.0);
-                                        if !current_id.is_empty() && ui.small_button("Reset to default device").clicked() {
-                                            crate::loopback::set_device_id("");
-                                        }
-                                    }
-                                    ui.add_space(8.0);
-                                    ui.label(overline("LEVEL"));
-                                    ui.add_space(4.0);
-                                    let level = crate::loopback::current_level();
-                                    ui.label(label_dim(format!("Level  {:.0}%", level * 100.0)));
-                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
-                                    ui.painter().rect_filled(rect, 4.0, theme.chrome);
-                                    let mut fill = rect;
-                                    fill.max.x = fill.min.x + fill.width() * level;
-                                    ui.painter().rect_filled(fill, 4.0, theme.accent);
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("REACTIVITY PRESET"));
-                                    ui.add_space(4.0);
-                                    let names = crate::loopback::preset_names();
-                                    let mut p = crate::loopback::current_preset();
-                                    let mut pick = p.name.clone();
-                                    egui::ComboBox::from_id_source("shader_preset_combo")
-                                        .selected_text(pick.clone())
-                                        .show_ui(ui, |ui| {
-                                            for n in &names {
-                                                ui.selectable_value(&mut pick, n.clone(), n);
-                                            }
-                                        });
-                                    if pick != p.name {
-                                        crate::loopback::apply_preset_by_name(&pick);
-                                        p = crate::loopback::current_preset();
-                                    }
-                                    ui.add_space(6.0);
-                                    let mut edited = false;
-                                    egui::Grid::new("shader_preset_grid")
-                                        .num_columns(2)
-                                        .spacing([8.0, 4.0])
-                                        .show(ui, |ui| {
-                                            ui.label(label_dim("Gain"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.gain, 1.0..=10.0)).changed();
-                                            ui.end_row();
-                                            ui.label(label_dim("Attack ms"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.attack_ms, 2.0..=200.0).logarithmic(true)).changed();
-                                            ui.end_row();
-                                            ui.label(label_dim("Release ms"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.release_ms, 40.0..=1000.0).logarithmic(true)).changed();
-                                            ui.end_row();
-                                            ui.label(label_dim("Bass"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.bass, 0.0..=2.0)).changed();
-                                            ui.end_row();
-                                            ui.label(label_dim("Low mid"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.low_mid, 0.0..=2.0)).changed();
-                                            ui.end_row();
-                                            ui.label(label_dim("High mid"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.high_mid, 0.0..=2.0)).changed();
-                                            ui.end_row();
-                                            ui.label(label_dim("Treble"));
-                                            edited |= ui.add(egui::Slider::new(&mut p.treble, 0.0..=2.0)).changed();
-                                            ui.end_row();
-                                        });
-                                    if edited {
-                                        crate::loopback::edit_preset_values(&p);
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        let mut name = crate::loopback::get_save_name();
-                                        ui.label(label_dim("Save as:"));
-                                        let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(110.0));
-                                        if resp.changed() {
-                                            crate::loopback::set_save_name(&name);
-                                        }
-                                        if ui.button("Save preset").clicked() {
-                                            let n = name.trim().to_string();
-                                            if !n.is_empty() {
-                                                crate::loopback::save_user_preset(&n, &p);
-                                            }
-                                        }
-                                        if crate::loopback::is_user_preset(&p.name) && ui.button("Delete preset").clicked() {
-                                            crate::loopback::delete_user_preset(&p.name);
-                                        }
-                                    });
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("VISUALIZER"));
-                                    ui.add_space(6.0);
-                                    // Live spectrum: 32 log-spaced bars, theme gradient.
-                                    let spec = crate::loopback::spectrum();
-                                    let bar_w = 5.0;
-                                    let gap_w = 2.0;
-                                    let total_w = ui.available_width();
-                                    let h = 64.0;
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(total_w, h + 14.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let painter = ui.painter_at(rect);
-                                    let mut x = rect.left() + 2.0;
-                                    for (i, &v) in spec.iter().enumerate() {
-                                        let bh = (v * h).clamp(2.0, h);
-                                        let bar = egui::Rect::from_min_max(
-                                            egui::pos2(x, rect.bottom() - 14.0 - bh),
-                                            egui::pos2(x + bar_w, rect.bottom() - 14.0),
-                                        );
-                                        // Accent → accent_light gradient by height.
-                                        let col = {
-                                            let a = theme.accent;
-                                            let b = theme.accent_light;
-                                            egui::Color32::from_rgb(
-                                                (a.r() as f32 + (b.r() as f32 - a.r() as f32) * v) as u8,
-                                                (a.g() as f32 + (b.g() as f32 - a.g() as f32) * v) as u8,
-                                                (a.b() as f32 + (b.b() as f32 - a.b() as f32) * v) as u8,
-                                            )
-                                        };
-                                        painter.rect_filled(bar, 1.5, col);
-                                        x += bar_w + gap_w;
-                                        let _ = i;
-                                        if x > rect.right() - bar_w {
-                                            break;
-                                        }
-                                    }
-                                    // Frequency axis hint.
-                                    painter.text(
-                                        egui::pos2(rect.left() + 2.0, rect.bottom() - 10.0),
-                                        egui::Align2::LEFT_BOTTOM,
-                                        "20 Hz",
-                                        egui::FontId::proportional(9.0),
-                                        theme.text_muted,
-                                    );
-                                    painter.text(
-                                        egui::pos2(rect.right() - 2.0, rect.bottom() - 10.0),
-                                        egui::Align2::RIGHT_BOTTOM,
-                                        "20 kHz",
-                                        egui::FontId::proportional(9.0),
-                                        theme.text_muted,
-                                    );
-                                    ui.add_space(6.0);
-                                    // Per-band meters: what's actually being sent.
-                                    let bands = crate::loopback::band_out();
-                                    let names = ["Bass", "Low mid", "High mid", "Treble"];
-                                    for (b, name) in names.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(label_dim(format!("{: >9}", name)));
-                                            let (r, _) = ui.allocate_exact_size(
-                                                egui::vec2(ui.available_width() - 44.0, 8.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            let painter = ui.painter_at(r);
-                                            painter.rect_filled(r, 3.0, theme.chrome);
-                                            let mut fill = r;
-                                            fill.max.x = fill.min.x + fill.width() * bands[b];
-                                            painter.rect_filled(fill, 3.0, theme.accent);
-                                        });
-                                    }
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("AUTO TUNE"));
-                                    ui.add_space(4.0);
-                                    ui.label(label_dim(
-                                        "Learns the audio that's playing and continuously adjusts gain + band balance for the best drive. Locks when converged.",
-                                    ));
-                                    ui.add_space(6.0);
-                                    let mut at = crate::loopback::autotune_on();
-                                    if switch(ui, &mut at, "Auto Tune — adapt to the music").changed() {
-                                        crate::loopback::set_autotune(at);
-                                    }
-                                    if crate::loopback::autotune_on() {
-                                        let (g, m) = crate::loopback::autotune_values();
-                                        let locked = crate::loopback::autotune_locked();
-                                        ui.add_space(4.0);
-                                        let state = if locked {
-                                            "Locked — converged. Toggle off/on to re-learn."
-                                        } else {
-                                            "Learning…"
-                                        };
-                                        ui.label(label_dim(format!(
-                                            "{state}   master ×{m:.2}   bass ×{:.2}  low ×{:.2}  high ×{:.2}  treble ×{:.2}",
-                                            g[0], g[1], g[2], g[3]
-                                        )));
-                                        if ui.button("Bake into preset").clicked() {
-                                            crate::loopback::bake_autotune();
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.label(overline("VRCHAT FEEDBACK"));
-                                    ui.add_space(4.0);
-                                    let echo = crate::loopback::feedback_recent(4000);
-                                    let (dot, txt) = if echo {
-                                        (egui::Color32::from_rgb(60, 220, 120), "VRChat is receiving OSC — params live")
-                                    } else {
-                                        (egui::Color32::from_rgb(230, 90, 90), "No OSC echo — check VRChat OSC enabled / avatar loaded")
-                                    };
-                                    ui.horizontal(|ui| {
-                                        let (drect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                        ui.painter().circle_filled(drect.center(), 4.0, dot);
-                                        ui.label(label_dim(txt));
-                                    });
-                                    ui.add_space(4.0);
-                                    let mut echoed: Vec<String> = Vec::new();
-                                    for key in ["ChocolaAmp", "audioLink_amplitude", "Bass", "LowMid", "HighMid", "Treble"] {
-                                        if let Some(v) = crate::loopback::feedback_value(&format!("/avatar/parameters/{key}")) {
-                                            echoed.push(format!("{key}={v:.2}"));
-                                        }
-                                    }
-                                    if echoed.is_empty() {
-                                        ui.label(label_dim("Echoed params: none yet"));
-                                    } else {
-                                        ui.label(label_dim(format!("Echoed: {}", echoed.join("  "))));
-                                    }
-                                    ui.add_space(8.0);
-                                    ui.label(overline("HOW IT WORKS"));
-                                    ui.add_space(4.0);
-                                    ui.label(label_dim("OSC params: ChocolaAmp, audioLink_amplitude, audioLink_volume, Bass/LowMid/HighMid/Treble"));
-                                    ui.label(label_dim("Auto mode: AudioLink worlds use the world's music. Everywhere else, ChocolaAmp drives the Voice path (FX blend tree)."));
-                                    ui.label(label_dim("Setup: Unity → Tools/Aayuri/Chocola Audio Bridge → Install Connector → upload → VRChat OSC On."));
-                                });
-                            });
-                    }
+                    MenuSection::ShaderAudio => shader_audio::page(ui),
 
                     // ── Apps ──────────────────────────────────────────────────
                     MenuSection::Apps => {

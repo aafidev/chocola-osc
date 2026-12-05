@@ -1,10 +1,11 @@
-//! WASAPI loopback → OSC loudness for the Perplexity shader Voice path.
+//! Audio capture → OSC loudness for the Perplexity shader Voice path.
 //!
 //! The shader does **not** read OSC. It reads world AudioLink (`_AudioTexture`)
 //! or falls back to material `_VoiceAmp` (Animator-driven). Chocola captures
-//! whatever is playing on the default output device (Spotify, YouTube, …)
-//! and writes `/avatar/parameters/ChocolaAmp` (never `/Voice` — that endpoint
-//! is read-only). An FX blend tree drives material `_VoiceAmp`.
+//! the now-playing app (process loopback, so Voicemeeter routing doesn't
+//! matter) or a picked device, and writes `/avatar/parameters/ChocolaAmp`
+//! (never `/Voice` — that endpoint is read-only). An FX blend tree drives
+//! material `_VoiceAmp`.
 
 use std::collections::HashMap;
 use std::net::UdpSocket;
@@ -34,7 +35,6 @@ const VIS_LINGER_MS: u64 = 1500;
 /// Current 0..1 amplitude, stored as f32 bits for the UI meter.
 static LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static SESSION_GEN: AtomicU64 = AtomicU64::new(1);
-static PACKETS: AtomicU64 = AtomicU64::new(0);
 
 // ── Spectrum visualizer + Auto Tune state (UI reads these) ────────────────
 /// Live spectrum: 32 log-spaced bins 0..1, smoothed for the visualizer.
@@ -203,36 +203,41 @@ fn set_dev(s: impl Into<String>) {
     }
 }
 
-/// One-line status for the Shader Audio window.
-pub fn ui_status() -> String {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return "Idle — tick “Send desktop audio to avatar”.".into();
-    }
-    let err = LAST_ERR.lock().ok().map(|s| s.clone()).unwrap_or_default();
-    if !err.is_empty() {
-        return format!("Capture error: {err}");
-    }
-    let dev = CAPTURE_DEV.lock().ok().map(|s| s.clone()).unwrap_or_default();
-    let pk = PACKETS.load(Ordering::Relaxed);
-    let lvl = current_level();
-    if pk == 0 {
-        format!(
-            "Opened “{}” but no loopback packets yet. Pick the device Windows volume mixer shows moving.",
-            if dev.is_empty() { "default output" } else { &dev }
-        )
-    } else if lvl < 0.01 {
-        let hint = if dev.to_lowercase().contains("voicemeeter") && !dev.to_lowercase().contains("out") {
-            " That’s a Voicemeeter send. Pick “Voicemeeter Out” (mix/record) — that’s the mixed music."
-        } else {
-            " Music isn’t playing on this device. In Volume Mixer, see which device Spotify/Chrome uses."
-        };
-        format!(
-            "Listening on “{}” ({pk} pkts) — silence.{hint}",
-            if dev.is_empty() { "default output" } else { &dev }
-        )
+/// What Shader Audio is doing right now, for the page's status pill.
+#[derive(Clone, Copy, PartialEq)]
+pub enum State {
+    Off,
+    Error,
+    Silent,
+    Live,
+}
+
+pub struct Status {
+    pub state: State,
+    /// Where audio comes from ("Spotify", a device name); empty when off.
+    pub source: String,
+    /// What to do about a non-live state; empty when live.
+    pub detail: String,
+}
+
+pub fn status() -> Status {
+    let source = CAPTURE_DEV.lock().ok().map(|s| s.clone()).unwrap_or_default();
+    let (state, detail) = if !ENABLED.load(Ordering::Relaxed) {
+        (State::Off, "Turn on to send what you're listening to to your avatar.".to_string())
+    } else if let Some(err) = LAST_ERR.lock().ok().map(|s| s.clone()).filter(|s| !s.is_empty()) {
+        (State::Error, err)
+    } else if current_level() >= 0.01 {
+        (State::Live, String::new())
+    } else if source.is_empty() {
+        (State::Silent, "Opening the audio source…".to_string())
+    } else if get_device_id().is_empty() {
+        (State::Silent, "Nothing is playing. Start some music — it's picked up automatically.".to_string())
+    } else if source.to_lowercase().contains("voicemeeter") && !source.to_lowercase().contains("out") {
+        (State::Silent, "That's a Voicemeeter input, which Windows can't listen to. Switch the source to Auto.".to_string())
     } else {
-        format!("Live on “{}”  ·  {:.0}%", if dev.is_empty() { "default output" } else { &dev }, lvl * 100.0)
-    }
+        (State::Silent, "Nothing is playing on this device. Switch the source to Auto, or pick the device the Volume Mixer shows moving.".to_string())
+    };
+    Status { state, source, detail }
 }
 
 // ── Audio device selection ────────────────────────────────────────────────
@@ -444,6 +449,7 @@ fn soft_sat(x: f32) -> f32 {
 
 /// One audio device for the UI dropdown.
 /// `id` is `"R:{guid}"` (speakers, WASAPI loopback) or `"C:{guid}"` (recording / Voicemeeter mix).
+#[derive(Clone)]
 pub struct AudioDevice {
     pub id: String,
     pub name: String,
@@ -451,8 +457,23 @@ pub struct AudioDevice {
     pub capture: bool,
 }
 
-/// Enumerate active render (output) devices. Safe to call from UI thread.
-pub fn enumerate_devices() -> Vec<AudioDevice> {
+/// Devices for the source picker. COM enumeration is too slow to run every
+/// frame, so the list is refreshed at most every 3 s.
+pub fn devices() -> Vec<AudioDevice> {
+    static CACHE: Mutex<Option<(Instant, Vec<AudioDevice>)>> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.lock() else { return enumerate_devices() };
+    match cache.as_ref() {
+        Some((at, list)) if at.elapsed() < Duration::from_secs(3) => list.clone(),
+        _ => {
+            let list = enumerate_devices();
+            *cache = Some((Instant::now(), list.clone()));
+            list
+        }
+    }
+}
+
+/// Enumerate active output and recording devices.
+fn enumerate_devices() -> Vec<AudioDevice> {
     let mut out = Vec::new();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -658,7 +679,6 @@ pub fn set_enabled(on: bool) {
     SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     if !on {
         LEVEL_BITS.store(0, Ordering::Relaxed);
-        PACKETS.store(0, Ordering::Relaxed);
         set_err("");
         set_dev("");
     }
@@ -732,15 +752,17 @@ fn app_exe_key(app: &str) -> Option<String> {
     Some(k)
 }
 
-/// Where the visualizer listens.
+/// What a capture stream listens to.
 #[derive(Clone, Debug, PartialEq)]
-enum VisTarget {
+enum Target {
     /// The now-playing app's own audio (process loopback, Windows 10 2004+).
     /// Works whatever device it plays on — including Voicemeeter's virtual
     /// inputs, whose endpoint loopback is always silent.
     Process(u32),
-    /// Endpoint loopback of an output device (fallback).
+    /// Loopback of an output device.
     Endpoint(String),
+    /// A recording device (e.g. a Voicemeeter Out bus), captured directly.
+    Input(String),
 }
 
 /// The audio-session process of the now-playing app (Spotify, the browser…):
@@ -779,12 +801,40 @@ unsafe fn session_pid_for_app(enumerator: &IMMDeviceEnumerator, key: &str) -> Op
     inactive
 }
 
-unsafe fn vis_target(enumerator: &IMMDeviceEnumerator) -> Option<VisTarget> {
+/// Auto: the now-playing app's audio, else the default output. The music
+/// visualizer always listens here; Shader Audio does unless a device is picked.
+unsafe fn auto_target(enumerator: &IMMDeviceEnumerator) -> Option<Target> {
     let app = crate::player::current().map(|n| n.app).unwrap_or_default();
     if let Some(pid) = app_exe_key(&app).and_then(|k| session_pid_for_app(enumerator, &k)) {
-        return Some(VisTarget::Process(pid));
+        return Some(Target::Process(pid));
     }
-    default_render_id(enumerator).map(VisTarget::Endpoint)
+    default_render_id(enumerator).map(Target::Endpoint)
+}
+
+/// Shader Audio's source: the picked device while it's plugged in, else Auto.
+unsafe fn shader_target(enumerator: &IMMDeviceEnumerator) -> Option<Target> {
+    let id = get_device_id();
+    let (input, raw) = match (id.strip_prefix("C:"), id.strip_prefix("R:")) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => (false, id.as_str()),
+    };
+    if !raw.is_empty() {
+        let flow = if input { eCapture } else { eRender };
+        let active = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).map_or(false, |col| {
+            (0..col.GetCount().unwrap_or(0)).any(|i| {
+                col.Item(i)
+                    .ok()
+                    .and_then(|d| d.GetId().ok())
+                    .and_then(|id| pwstr_to_string(id.0))
+                    .map_or(false, |id| id == raw)
+            })
+        });
+        if active {
+            return Some(if input { Target::Input(raw.to_string()) } else { Target::Endpoint(raw.to_string()) });
+        }
+    }
+    auto_target(enumerator)
 }
 
 #[windows::core::implement(windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler)]
@@ -853,112 +903,160 @@ unsafe fn process_loopback_client(pid: u32) -> windows::core::Result<IAudioClien
     unk.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?.cast()
 }
 
-unsafe fn vis_session() -> windows::core::Result<()> {
-    use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK};
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let target = vis_target(&enumerator).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+/// A started, event-driven capture stream; stops and closes on drop.
+struct Stream {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    event: windows::Win32::Foundation::HANDLE,
+    channels: usize,
+    bits: u16,
+    block: usize,
+    sample_rate: u32,
+    is_float: bool,
+    /// "Spotify" for an app, the device's friendly name otherwise.
+    label: String,
+}
 
-    let event = CreateEventW(None, false, false, None)?;
-    let (client, channels, bits, block, sample_rate, is_float, label) = match &target {
-        VisTarget::Process(pid) => {
-            let client = process_loopback_client(*pid)?;
-            // Process loopback has no mix format; ask for 48 kHz stereo float.
-            let fmt = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
-                nChannels: 2,
-                nSamplesPerSec: 48_000,
-                nAvgBytesPerSec: 48_000 * 8,
-                nBlockAlign: 8,
-                wBitsPerSample: 32,
-                cbSize: 0,
-            };
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                200_000,
-                0,
-                &fmt,
-                None,
-            )?;
-            let exe = crate::win_util::exe_name(*pid).and_then(|p| p.rsplit('\\').next().map(String::from)).unwrap_or_default();
-            (client, 2usize, 32u16, 8usize, 48_000u32, true, format!("{exe} (pid {pid})"))
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            let _ = windows::Win32::Foundation::CloseHandle(self.event);
         }
-        VisTarget::Endpoint(id) => {
-            let device = enumerator.GetDevice(windows::core::PCWSTR(windows::core::HSTRING::from(id.as_str()).as_ptr()))?;
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            let mix = client.GetMixFormat()?;
-            let fmt = *mix;
-            let is_float = is_float_format(mix);
-            let init = client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                200_000,
-                0,
-                mix,
-                None,
-            );
-            CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
-            init?;
-            (
-                client,
-                fmt.nChannels.max(1) as usize,
-                fmt.wBitsPerSample,
-                fmt.nBlockAlign as usize,
-                fmt.nSamplesPerSec,
-                is_float,
-                get_device_friendly_name(&device),
-            )
+    }
+}
+
+impl Stream {
+    unsafe fn open(enumerator: &IMMDeviceEnumerator, target: &Target) -> windows::core::Result<Stream> {
+        use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK};
+        let (client, channels, bits, block, sample_rate, is_float, label) = match target {
+            Target::Process(pid) => {
+                let client = process_loopback_client(*pid)?;
+                // Process loopback has no mix format; ask for 48 kHz stereo float.
+                let fmt = WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                    nChannels: 2,
+                    nSamplesPerSec: 48_000,
+                    nAvgBytesPerSec: 48_000 * 8,
+                    nBlockAlign: 8,
+                    wBitsPerSample: 32,
+                    cbSize: 0,
+                };
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    200_000,
+                    0,
+                    &fmt,
+                    None,
+                )?;
+                let label = crate::win_util::exe_name(*pid)
+                    .and_then(|p| p.rsplit(['\\', '/']).next().map(|f| f.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()))
+                    .unwrap_or_else(|| format!("pid {pid}"));
+                (client, 2usize, 32u16, 8usize, 48_000u32, true, label)
+            }
+            Target::Endpoint(id) | Target::Input(id) => {
+                let device = enumerator.GetDevice(windows::core::PCWSTR(windows::core::HSTRING::from(id.as_str()).as_ptr()))?;
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let mix = client.GetMixFormat()?;
+                let fmt = *mix;
+                let is_float = is_float_format(mix);
+                let loopback = if matches!(target, Target::Endpoint(_)) { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+                let init = client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    loopback | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    200_000,
+                    0,
+                    mix,
+                    None,
+                );
+                CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
+                init?;
+                (
+                    client,
+                    fmt.nChannels.max(1) as usize,
+                    fmt.wBitsPerSample,
+                    fmt.nBlockAlign as usize,
+                    fmt.nSamplesPerSec,
+                    is_float,
+                    get_device_friendly_name(&device),
+                )
+            }
+        };
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+        let stream = Stream {
+            capture: client.GetService().or_else(|e| {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                Err(e)
+            })?,
+            client,
+            event,
+            channels,
+            bits,
+            block,
+            sample_rate,
+            is_float,
+            label,
+        };
+        stream.client.SetEventHandle(stream.event)?;
+        stream.client.Start()?;
+        Ok(stream)
+    }
+
+    /// Wait up to `ms` for audio, then append every pending packet to `out`
+    /// as mono samples (silent packets as zeros). Returns frames read; 0 is
+    /// normal for process loopback while the app is quiet.
+    unsafe fn read(&self, ms: u32, scratch: &mut Vec<u8>, out: &mut Vec<f32>) -> windows::core::Result<usize> {
+        windows::Win32::System::Threading::WaitForSingleObject(self.event, ms);
+        let mut total = 0usize;
+        loop {
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let (mut frames, mut flags) = (0u32, 0u32);
+            self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            if frames == 0 {
+                let _ = self.capture.ReleaseBuffer(0);
+                return Ok(total);
+            }
+            if flags & 1 != 0 || data.is_null() {
+                let _ = self.capture.ReleaseBuffer(frames);
+                out.extend(std::iter::repeat(0.0).take(frames as usize));
+            } else {
+                // Copy before ReleaseBuffer: the buffer is reused after it.
+                scratch.clear();
+                scratch.extend_from_slice(std::slice::from_raw_parts(data, frames as usize * self.block));
+                let _ = self.capture.ReleaseBuffer(frames);
+                decode_mono(scratch, self.channels, self.bits, self.is_float, out);
+            }
+            total += frames as usize;
         }
-    };
-    client.SetEventHandle(event)?;
-    let capture: IAudioCaptureClient = client.GetService()?;
-    client.Start()?;
-    println!("[Visualizer] Listening to {label}");
+    }
+}
+
+unsafe fn vis_session() -> windows::core::Result<()> {
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let target = auto_target(&enumerator).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let stream = Stream::open(&enumerator, &target)?;
+    println!("[Visualizer] Listening to {}", stream.label);
 
     let mut samples: Vec<f32> = Vec::with_capacity(FFT_N * 4);
-    let mut owned: Vec<u8> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
     let mut smooth = [0.0f32; 32];
     let mut last = Instant::now();
     let mut checked = Instant::now();
     let mut got_audio = Instant::now();
-    let result = loop {
+    loop {
         if !vis_wanted() {
-            break Ok(());
+            return Ok(());
         }
         // Follow the music: another app started playing, or the default changed.
         if checked.elapsed() >= Duration::from_secs(2) {
             checked = Instant::now();
-            if vis_target(&enumerator).map_or(false, |t| t != target) {
-                break Ok(());
+            if auto_target(&enumerator).map_or(false, |t| t != target) {
+                return Ok(());
             }
         }
-        WaitForSingleObject(event, 50);
-        loop {
-            let mut data: *mut u8 = std::ptr::null_mut();
-            let (mut frames, mut flags) = (0u32, 0u32);
-            match capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
-                Ok(()) if frames > 0 && !data.is_null() => {
-                    owned.clear();
-                    owned.extend_from_slice(std::slice::from_raw_parts(data, frames as usize * block));
-                    let _ = capture.ReleaseBuffer(frames);
-                    got_audio = Instant::now();
-                    if flags & 1 != 0 {
-                        samples.extend(std::iter::repeat(0.0).take(frames as usize));
-                    } else {
-                        decode_mono(&owned, channels, bits, is_float, &mut samples);
-                    }
-                }
-                Ok(()) => {
-                    let _ = capture.ReleaseBuffer(0);
-                    break;
-                }
-                Err(e) => {
-                    let _ = client.Stop();
-                    let _ = windows::Win32::Foundation::CloseHandle(event);
-                    return Err(e);
-                }
-            }
+        if stream.read(50, &mut scratch, &mut samples)? > 0 {
+            got_audio = Instant::now();
         }
         if last.elapsed() >= Duration::from_millis(16) {
             last = Instant::now();
@@ -967,7 +1065,7 @@ unsafe fn vis_session() -> windows::core::Result<()> {
                 samples.drain(..excess);
             }
             if samples.len() >= FFT_N {
-                let (_, mags) = analyze_bands(&samples[..FFT_N], sample_rate);
+                let (_, mags) = analyze_bands(&samples[..FFT_N], stream.sample_rate);
                 samples.clear();
                 publish_vis(&mags, &mut smooth);
             } else if got_audio.elapsed() > Duration::from_millis(200) {
@@ -975,10 +1073,7 @@ unsafe fn vis_session() -> windows::core::Result<()> {
                 publish_vis(&[0.0; SPEC_BINS], &mut smooth);
             }
         }
-    };
-    let _ = client.Stop();
-    let _ = windows::Win32::Foundation::CloseHandle(event);
-    result
+    }
 }
 
 fn capture_thread() {
@@ -1020,88 +1115,18 @@ fn run_session() -> windows::core::Result<()> {
 
 unsafe fn run_session_inner() -> windows::core::Result<()> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-
-    let wanted_raw = get_device_id();
-    let (want_capture, wanted_id) = if let Some(rest) = wanted_raw.strip_prefix("C:") {
-        (true, rest)
-    } else if let Some(rest) = wanted_raw.strip_prefix("R:") {
-        (false, rest)
-    } else {
-        (false, wanted_raw.as_str())
-    };
-
-    let device = if wanted_id.is_empty() {
-        enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
-    } else {
-        let flow = if want_capture { eCapture } else { eRender };
-        let collection = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
-        let count = collection.GetCount()?;
-        let mut found = None;
-        for i in 0..count {
-            let d = collection.Item(i)?;
-            let id = pwstr_to_string(d.GetId()?.0).unwrap_or_default();
-            if id == wanted_id {
-                found = Some(d);
-                break;
-            }
-        }
-        match found {
-            Some(d) => d,
-            None => {
-                eprintln!("[ShaderAudio] Device '{wanted_id}' not found, falling back to default render");
-                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
-            }
-        }
-    };
-    let device_name = get_device_friendly_name(&device);
-    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-
-    let mix = client.GetMixFormat()?;
-    if mix.is_null() {
-        return Err(windows::core::Error::from(
-            windows::Win32::Foundation::E_FAIL,
-        ));
-    }
-    let fmt = *mix;
-    let channels = fmt.nChannels.max(1) as usize;
-    let bits = fmt.wBitsPerSample;
-    let tag = fmt.wFormatTag;
-    let block = fmt.nBlockAlign as usize;
-    let sample_rate = fmt.nSamplesPerSec;
-    let is_float = is_float_format(mix);
-
-    let flags = if want_capture && !wanted_id.is_empty() {
-        0
-    } else {
-        AUDCLNT_STREAMFLAGS_LOOPBACK
-    };
-    let hns = 1_000_000i64;
-    client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        flags,
-        hns,
-        0,
-        mix,
-        None,
-    )?;
-
-    let capture: IAudioCaptureClient = client.GetService()?;
-    client.Start()?;
-    set_err("");
-    set_dev(device_name.clone());
-    PACKETS.store(0, Ordering::Relaxed);
     let gen = SESSION_GEN.load(Ordering::Relaxed);
+    let target = shader_target(&enumerator).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let stream = Stream::open(&enumerator, &target)?;
+    set_err("");
+    set_dev(stream.label.clone());
     println!(
-        "[ShaderAudio] Loopback started on '{}' ({} Hz, {} ch, {}-bit, {})",
-        if device_name.is_empty() {
-            "default device"
-        } else {
-            &device_name
-        },
-        sample_rate,
-        channels,
-        bits,
-        if is_float { "float" } else { "pcm" }
+        "[ShaderAudio] Listening to '{}' ({} Hz, {} ch, {}-bit, {})",
+        stream.label,
+        stream.sample_rate,
+        stream.channels,
+        stream.bits,
+        if stream.is_float { "float" } else { "pcm" }
     );
 
     let socket = UdpSocket::bind("127.0.0.1:0").ok();
@@ -1109,156 +1134,140 @@ unsafe fn run_session_inner() -> windows::core::Result<()> {
         set_err("could not bind UDP socket for OSC");
     }
     let mut env = 0.0f32;
-    let mut env_t = Instant::now();
     let mut band_env = [0.0f32; 4];
-    let mut last_send = Instant::now();
-    let mut sample_buf: Vec<f32> = Vec::with_capacity(FFT_N * 4);
-    let mut owned: Vec<u8> = Vec::new();
+    let mut tick = Instant::now();
+    let mut checked = Instant::now();
+    let mut samples: Vec<f32> = Vec::with_capacity(FFT_N * 4);
+    let mut scratch: Vec<u8> = Vec::new();
+    // Loudness of everything read since the last tick.
+    let (mut sum_sq, mut count) = (0.0f64, 0usize);
 
-    while capture_wanted() && SESSION_GEN.load(Ordering::Relaxed) == gen {
-        let mut data: *mut u8 = std::ptr::null_mut();
-        let mut frames: u32 = 0;
-        let mut flags: u32 = 0;
-        match capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
-            Ok(()) if !data.is_null() && frames > 0 => {
-                PACKETS.fetch_add(1, Ordering::Relaxed);
-                let bytes = frames as usize * block;
-                owned.clear();
-                owned.extend_from_slice(std::slice::from_raw_parts(data, bytes));
-                let _ = capture.ReleaseBuffer(frames);
-                let silent = flags & 1 != 0;
-                let rms = if silent {
-                    0.0
-                } else {
-                    rms_from_bytes(&owned, channels, bits, is_float, tag)
-                };
-                if !silent {
-                    decode_mono(&owned, channels, bits, is_float, &mut sample_buf);
-                }
-                // Time-constant envelope: dt-based, so packet timing jitter
-                // can't change the feel (old code stepped per-packet → choppy).
-                let now = Instant::now();
-                let dt = now
-                    .duration_since(env_t)
-                    .as_secs_f32()
-                    .clamp(0.001, 0.1);
-                env_t = now;
-                let p = current_preset();
-                let attack = (-dt / (p.attack_ms / 1000.0).max(0.001)).exp();
-                let release = (-dt / (p.release_ms / 1000.0).max(0.001)).exp();
-                if rms > env {
-                    env = env * attack + rms * (1.0 - attack);
-                } else {
-                    env = env * release;
-                }
-                let (gains, master) = autotune_apply(&p);
-                let amp = soft_sat(env * master).clamp(0.0, 1.0);
-                LEVEL_BITS.store(amp.to_bits(), Ordering::Relaxed);
-
-                if last_send.elapsed() >= Duration::from_millis(16) {
-                    last_send = Instant::now();
-                    // Fresh window: if a backlog built up, keep only the most
-                    // recent FFT_N samples (old code analyzed stale audio).
-                    if sample_buf.len() > FFT_N {
-                        let excess = sample_buf.len() - FFT_N;
-                        sample_buf.drain(..excess);
-                    }
-                    let (raw, mags) = if sample_buf.len() >= FFT_N {
-                        let buf: Vec<f32> = sample_buf.drain(..FFT_N).collect();
-                        analyze_bands(&buf, sample_rate)
-                    } else {
-                        ([amp, amp * 0.7, amp * 0.5, amp * 0.35], [0.0f32; SPEC_BINS])
-                    };
-                    publish_spectrum(&mags);
-
-                    // ── Auto Tune: learn the material, adapt gains ──────
-                    // Target: with music playing, each band's drive should sit
-                    // near ~0.7. A band consistently low → ease its gain up;
-                    // pinning at the top → ease down. Locks when converged.
-                    if AUTOTUNE_ON.load(Ordering::Relaxed)
-                        && !AUTOTUNE_LOCKED.load(Ordering::Relaxed)
-                    {
-                        let (mut atg, mut atm) = autotune_values();
-                        let step = 1.0 - (-0.5 * dt).exp(); // ~0.5 s time constant
-                        let mut moved = 0.0f32;
-                        for b in 0..4 {
-                            // Only adapt on real signal in this band.
-                            if band_env[b] < 0.05 {
-                                continue;
-                            }
-                            let target = 0.70;
-                            let err = target - (band_env[b] * atg[b]).min(1.0);
-                            let adj = err * step * 0.5;
-                            atg[b] = (atg[b] + adj).clamp(0.3, 3.0);
-                            moved += adj.abs();
-                        }
-                        // Master: pull overall drive toward 0.75.
-                        if amp > 0.02 {
-                            let err = 0.75 - amp;
-                            let adj = err * step * 0.3;
-                            atm = (atm + adj).clamp(0.5, 4.0);
-                            moved += adj.abs();
-                        }
-                        if let Ok(mut g) = AUTOTUNE_GAIN.lock() {
-                            *g = atg;
-                        }
-                        if let Ok(mut m) = AUTOTUNE_MASTER.lock() {
-                            *m = atm;
-                        }
-                        // Converged when adjustments stay tiny for a while.
-                        if moved < 0.001 {
-                            AT_STILL.fetch_add(1, Ordering::Relaxed);
-                            if AT_STILL.load(Ordering::Relaxed) > 600 {
-                                AUTOTUNE_LOCKED.store(true, Ordering::SeqCst);
-                            }
-                        } else {
-                            AT_STILL.store(0, Ordering::Relaxed);
-                        }
-                    }
-                    // Per-band envelope with the same attack/release feel,
-                    // then gains (preset × autotune), then soft saturation.
-                    for b in 0..4 {
-                        let g = if raw[b] > band_env[b] { attack } else { release };
-                        band_env[b] = band_env[b] * g + raw[b] * (1.0 - g);
-                    }
-                    let bands = [
-                        soft_sat(band_env[0] * gains[0]).clamp(0.0, 1.0),
-                        soft_sat(band_env[1] * gains[1]).clamp(0.0, 1.0),
-                        soft_sat(band_env[2] * gains[2]).clamp(0.0, 1.0),
-                        soft_sat(band_env[3] * gains[3]).clamp(0.0, 1.0),
-                    ];
-                    if let Ok(mut bo) = BAND_OUT.lock() {
-                        *bo = bands;
-                    }
-                    // Visualizer-only capture must not drive the avatar.
-                    if ENABLED.load(Ordering::Relaxed) {
-                        if let Some(ref sock) = socket {
-                            send_all(sock, amp, rms.max(amp * 0.5), bands);
-                        }
-                    }
-                }
-            }
-            Ok(()) => {
-                let _ = capture.ReleaseBuffer(0);
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(8));
+    let result = loop {
+        if !capture_wanted() || SESSION_GEN.load(Ordering::Relaxed) != gen {
+            break Ok(());
+        }
+        // Follow the music in Auto, and fall back when a picked device goes away.
+        if checked.elapsed() >= Duration::from_secs(2) {
+            checked = Instant::now();
+            if shader_target(&enumerator).map_or(false, |t| t != target) {
+                break Ok(());
             }
         }
-    }
+        let start = samples.len();
+        if let Err(e) = stream.read(16, &mut scratch, &mut samples) {
+            break Err(e);
+        }
+        for s in &samples[start..] {
+            sum_sq += (*s as f64) * (*s as f64);
+        }
+        count += samples.len() - start;
 
-    let _ = client.Stop();
-    CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
+        // Ticks run on time, not on packets: process loopback delivers nothing
+        // while the app is quiet, and the avatar must still see the fall to 0.
+        if tick.elapsed() < Duration::from_millis(16) {
+            continue;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(tick).as_secs_f32().clamp(0.001, 0.1);
+        tick = now;
+        let rms = if count > 0 { (sum_sq / count as f64).sqrt() as f32 } else { 0.0 };
+        (sum_sq, count) = (0.0, 0);
+
+        // Time-constant envelope: dt-based, so timing jitter can't change the feel.
+        let p = current_preset();
+        let attack = (-dt / (p.attack_ms / 1000.0).max(0.001)).exp();
+        let release = (-dt / (p.release_ms / 1000.0).max(0.001)).exp();
+        if rms > env {
+            env = env * attack + rms * (1.0 - attack);
+        } else {
+            env *= release;
+        }
+        let (gains, master) = autotune_apply(&p);
+        let amp = soft_sat(env * master).clamp(0.0, 1.0);
+        LEVEL_BITS.store(amp.to_bits(), Ordering::Relaxed);
+
+        // Fresh window: if a backlog built up, keep only the most recent FFT_N samples.
+        if samples.len() > FFT_N {
+            let excess = samples.len() - FFT_N;
+            samples.drain(..excess);
+        }
+        let (raw, mags) = if samples.len() >= FFT_N {
+            let r = analyze_bands(&samples, stream.sample_rate);
+            samples.clear();
+            r
+        } else {
+            ([amp, amp * 0.7, amp * 0.5, amp * 0.35], [0.0f32; SPEC_BINS])
+        };
+        publish_spectrum(&mags);
+
+        // ── Auto Tune: learn the material, adapt gains ──────
+        // Target: with music playing, each band's drive should sit
+        // near ~0.7. A band consistently low → ease its gain up;
+        // pinning at the top → ease down. Locks when converged.
+        if AUTOTUNE_ON.load(Ordering::Relaxed) && !AUTOTUNE_LOCKED.load(Ordering::Relaxed) {
+            let (mut atg, mut atm) = autotune_values();
+            let step = 1.0 - (-0.5 * dt).exp(); // ~0.5 s time constant
+            let mut moved = 0.0f32;
+            for b in 0..4 {
+                // Only adapt on real signal in this band.
+                if band_env[b] < 0.05 {
+                    continue;
+                }
+                let err = 0.70 - (band_env[b] * atg[b]).min(1.0);
+                let adj = err * step * 0.5;
+                atg[b] = (atg[b] + adj).clamp(0.3, 3.0);
+                moved += adj.abs();
+            }
+            // Master: pull overall drive toward 0.75.
+            if amp > 0.02 {
+                let adj = (0.75 - amp) * step * 0.3;
+                atm = (atm + adj).clamp(0.5, 4.0);
+                moved += adj.abs();
+            }
+            if let Ok(mut g) = AUTOTUNE_GAIN.lock() {
+                *g = atg;
+            }
+            if let Ok(mut m) = AUTOTUNE_MASTER.lock() {
+                *m = atm;
+            }
+            // Converged when adjustments stay tiny for a while.
+            if moved < 0.001 {
+                if AT_STILL.fetch_add(1, Ordering::Relaxed) + 1 > 600 {
+                    AUTOTUNE_LOCKED.store(true, Ordering::SeqCst);
+                }
+            } else {
+                AT_STILL.store(0, Ordering::Relaxed);
+            }
+        }
+        // Per-band envelope with the same attack/release feel,
+        // then gains (preset × autotune), then soft saturation.
+        let mut bands = [0.0f32; 4];
+        for b in 0..4 {
+            let g = if raw[b] > band_env[b] { attack } else { release };
+            band_env[b] = band_env[b] * g + raw[b] * (1.0 - g);
+            bands[b] = soft_sat(band_env[b] * gains[b]).clamp(0.0, 1.0);
+        }
+        if let Ok(mut bo) = BAND_OUT.lock() {
+            *bo = bands;
+        }
+        if let Some(ref sock) = socket {
+            send_all(sock, amp, rms.max(amp * 0.5), bands);
+        }
+    };
+
+    drop(stream);
     LEVEL_BITS.store(0, Ordering::Relaxed);
     if let Ok(mut sp) = SPECTRUM.lock() {
         *sp = [0.0; 32];
     }
+    if let Ok(mut bo) = BAND_OUT.lock() {
+        *bo = [0.0; 4];
+    }
     if let Some(ref sock) = socket {
         send_amp(sock, 0.0);
     }
-    println!("[ShaderAudio] Loopback stopped.");
-    Ok(())
+    println!("[ShaderAudio] Capture stopped.");
+    result
 }
 
 fn is_float_format(mix: *const WAVEFORMATEX) -> bool {
@@ -1273,33 +1282,6 @@ fn is_float_format(mix: *const WAVEFORMATEX) -> bool {
             return sub == SUBTYPE_IEEE_FLOAT;
         }
         false
-    }
-}
-
-fn rms_from_bytes(bytes: &[u8], channels: usize, bits: u16, is_float: bool, tag: u16) -> f32 {
-    let _ = tag;
-    let frame_bytes = ((bits as usize + 7) / 8) * channels;
-    if frame_bytes == 0 || bytes.len() < frame_bytes {
-        return 0.0;
-    }
-    let frames = bytes.len() / frame_bytes;
-    let mut sum = 0.0f64;
-    let mut n = 0u32;
-    for i in 0..frames {
-        let off = i * frame_bytes;
-        let mut acc = 0.0f32;
-        for ch in 0..channels {
-            let s = sample_at(&bytes[off..], ch, bits, is_float);
-            acc += s;
-        }
-        let m = acc / channels as f32;
-        sum += (m as f64) * (m as f64);
-        n += 1;
-    }
-    if n == 0 {
-        0.0
-    } else {
-        (sum / n as f64).sqrt() as f32
     }
 }
 
@@ -1522,7 +1504,7 @@ mod probe {
             println!("media session: {:?}", crate::media::get_current_media());
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
             let def = default_render_id(&en).unwrap_or_default();
-            println!("visualizer target: {:?} (default {def})", vis_target(&en));
+            println!("auto target: {:?} (default {def})", auto_target(&en));
             {
                 use windows::core::Interface;
                 use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2};
