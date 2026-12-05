@@ -2,7 +2,7 @@ use rspotify::{
     prelude::*,
     AuthCodeSpotify, Credentials, OAuth, scopes, Config,
     model::{
-        PlayableItem, PlayableId, TrackId, PlaylistId,
+        FullTrack, Image, Offset, PlayContextId, PlayableItem, PlayableId, TrackId, PlaylistId, AlbumId,
         SearchType, SearchResult,
     },
 };
@@ -11,35 +11,68 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 use webbrowser;
-use crate::osc;
 use crossbeam_channel::{unbounded, Sender, Receiver};
 use lazy_static::lazy_static;
 
 // ── Public data types ────────────────────────────────────────────────────────
 
 pub struct NowPlayingInfo {
-    pub info: String,
     pub song_name: String,
     pub artist: String,
     pub progress_ms: u64,
     pub duration_ms: u64,
+    pub album: String,
     pub album_art_url: Option<String>,
-    #[allow(dead_code)]
     pub track_uri: Option<String>,
     pub is_playing: bool,
 }
 
+#[derive(Clone)]
 pub struct TrackResult {
     pub name: String,
     pub artist: String,
+    pub album: String,
     pub uri: String,
+    /// "spotify:album:…", so playing from search continues through the album.
+    pub album_uri: Option<String>,
+    /// Small (~64 px) cover for lists.
+    pub image_url: Option<String>,
     pub duration_ms: u64,
 }
 
+#[derive(Clone)]
 pub struct PlaylistInfo {
     pub name: String,
     pub id: String,
     pub track_count: u32,
+    pub owner: String,
+    pub image_url: Option<String>,
+}
+
+/// Smallest image at least `min` px wide (Spotify lists 640/300/64).
+fn pick_image(images: &[Image], min: u32) -> Option<String> {
+    images
+        .iter()
+        .filter(|i| i.width.map_or(true, |w| w >= min))
+        .min_by_key(|i| i.width.unwrap_or(u32::MAX))
+        .or_else(|| images.first())
+        .map(|i| i.url.clone())
+}
+
+fn artists(t: &FullTrack) -> String {
+    t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn track_result(t: FullTrack) -> TrackResult {
+    TrackResult {
+        artist: artists(&t),
+        album: t.album.name.clone(),
+        uri: t.id.as_ref().map(|id| id.uri()).unwrap_or_default(),
+        album_uri: t.album.id.as_ref().map(|id| id.uri()),
+        image_url: pick_image(&t.album.images, 60),
+        duration_ms: t.duration.num_milliseconds().max(0) as u64,
+        name: t.name,
+    }
 }
 
 // ── Spotify client singleton ─────────────────────────────────────────────────
@@ -257,64 +290,15 @@ pub async fn get_current_spotify_song() -> Option<NowPlayingInfo> {
     let is_playing = playback.is_playing;
 
     if let Some(PlayableItem::Track(track)) = playback.item {
-        let artist = track
-            .artists
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let title = track.name.clone();
-
-        let progress_ms = playback
-            .progress
-            .map(|d| d.num_milliseconds().max(0) as u64)
-            .unwrap_or(0);
-        let duration_ms = track.duration.num_milliseconds().max(0) as u64;
-
-        // ASCII progress bar for the OSC info string
-        let bar_width = 20usize;
-        let ratio = if duration_ms > 0 {
-            progress_ms as f64 / duration_ms as f64
-        } else {
-            0.0
-        };
-        let filled = (ratio * bar_width as f64).round() as usize;
-        let bar = format!("[{}{}]", "■".repeat(filled), "─".repeat(bar_width - filled));
-        let fmt_ms = |ms: u64| {
-            let s = ms / 1000;
-            format!("{:02}:{:02}", s / 60, s % 60)
-        };
-        let status = if is_playing { "▶ Playing" } else { "⏸ Paused" };
-        let info = format!(
-            "{} — {}\n{} {}/{}\n{}",
-            artist,
-            title,
-            bar,
-            fmt_ms(progress_ms),
-            fmt_ms(duration_ms),
-            status
-        );
-
-        // Pick the smallest image ≥100px for the album art thumbnail
-        let album_art_url = track
-            .album
-            .images
-            .iter()
-            .filter(|i| i.width.map(|w| w >= 100).unwrap_or(true))
-            .min_by_key(|i| i.width.unwrap_or(u32::MAX))
-            .or_else(|| track.album.images.first())
-            .map(|i| i.url.clone());
-
-        let track_uri = track.id.as_ref().map(|id| id.uri());
-
+        let progress_ms = playback.progress.map(|d| d.num_milliseconds().max(0) as u64).unwrap_or(0);
         return Some(NowPlayingInfo {
-            info,
-            song_name: title,
-            artist,
+            song_name: track.name.clone(),
+            artist: artists(&track),
             progress_ms,
-            duration_ms,
-            album_art_url,
-            track_uri,
+            duration_ms: track.duration.num_milliseconds().max(0) as u64,
+            album: track.album.name.clone(),
+            album_art_url: pick_image(&track.album.images, 300),
+            track_uri: track.id.as_ref().map(|id| id.uri()),
             is_playing,
         });
     }
@@ -339,20 +323,7 @@ pub async fn search_tracks(query: &str, limit: u32) -> Vec<TrackResult> {
         .search(query, SearchType::Track, None, None, Some(limit), None)
         .await
     {
-        Ok(SearchResult::Tracks(page)) => page
-            .items
-            .into_iter()
-            .map(|t| {
-                let artist = t
-                    .artists
-                    .iter()
-                    .map(|a| a.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let uri = t.id.as_ref().map(|id| id.uri()).unwrap_or_default();
-                let duration_ms = t.duration.num_milliseconds().max(0) as u64;
-                TrackResult { name: t.name, artist, uri, duration_ms }
-            })
+        Ok(SearchResult::Tracks(page)) => page.items.into_iter().map(track_result)
             .collect(),
         _ => vec![],
     }
@@ -380,9 +351,11 @@ pub async fn get_user_playlists() -> Vec<PlaylistInfo> {
                 let fetched = page.items.len() as u32;
                 for p in page.items {
                     all.push(PlaylistInfo {
-                        name: p.name,
                         id: p.id.id().to_string(),
                         track_count: p.tracks.total,
+                        owner: p.owner.display_name.clone().unwrap_or_default(),
+                        image_url: pick_image(&p.images, 160),
+                        name: p.name,
                     });
                 }
                 if page.next.is_none() || fetched < 50 {
@@ -423,15 +396,7 @@ pub async fn get_playlist_tracks(playlist_id: &str) -> Vec<TrackResult> {
                 let fetched = page.items.len() as u32;
                 for item in page.items {
                     if let Some(PlayableItem::Track(t)) = item.track {
-                        let artist = t
-                            .artists
-                            .iter()
-                            .map(|a| a.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let uri = t.id.as_ref().map(|id| id.uri()).unwrap_or_default();
-                        let duration_ms = t.duration.num_milliseconds().max(0) as u64;
-                        all.push(TrackResult { name: t.name, artist, uri, duration_ms });
+                        all.push(track_result(t));
                     }
                 }
                 if page.next.is_none() || fetched < 50 {
@@ -488,37 +453,49 @@ pub async fn toggle_playback(is_currently_playing: bool) {
     }
 }
 
-/// Play a specific track by Spotify URI (e.g. "spotify:track:xxx").
-pub async fn play_uri(uri: &str) {
+/// Play `track_uri`. With a context ("spotify:playlist:…" / "spotify:album:…")
+/// playback continues through it afterwards, like clicking a row in Spotify.
+pub async fn play(track_uri: &str, context_uri: Option<&str>) {
     if SPOTIFY_AUTH_STATE.load(Ordering::Relaxed) != 1 {
         return;
     }
-    let spotify = match SPOTIFY.get() {
-        Some(s) => s,
-        None => return,
-    };
+    let Some(spotify) = SPOTIFY.get() else { return };
     if !ensure_spotify_token_valid(spotify).await {
         return;
     }
-    if let Ok(id) = TrackId::from_uri(uri) {
-        let _ = spotify
-            .start_uris_playback([PlayableId::Track(id)], None, None, None)
-            .await;
+    let context = context_uri.and_then(|c| {
+        if let Some(id) = c.strip_prefix("spotify:playlist:") {
+            PlaylistId::from_id(id).ok().map(PlayContextId::Playlist)
+        } else if let Some(id) = c.strip_prefix("spotify:album:") {
+            AlbumId::from_id(id).ok().map(PlayContextId::Album)
+        } else {
+            None
+        }
+    });
+    let result = match context {
+        Some(ctx) => {
+            spotify
+                .start_context_playback(ctx, None, Some(Offset::Uri(track_uri.to_string())), None)
+                .await
+        }
+        None => match TrackId::from_uri(track_uri) {
+            Ok(id) => spotify.start_uris_playback([PlayableId::Track(id)], None, None, None).await,
+            Err(_) => return,
+        },
+    };
+    if let Err(e) = result {
+        eprintln!("[spotify] play failed: {e}");
     }
 }
 
-// ── OSC integration ───────────────────────────────────────────────────────────
-
-pub async fn start_spotify_osc_updates(stop_rx: std::sync::mpsc::Receiver<()>) {
-    use tokio::time::{sleep, Duration};
-    loop {
-        if stop_rx.try_recv().is_ok() {
-            break;
+pub async fn seek(position_ms: u64) {
+    if SPOTIFY_AUTH_STATE.load(Ordering::Relaxed) != 1 {
+        return;
+    }
+    if let Some(s) = SPOTIFY.get() {
+        if ensure_spotify_token_valid(s).await {
+            let _ = s.seek_track(chrono::Duration::milliseconds(position_ms as i64), None).await;
         }
-        if let Some(ref song) = get_current_spotify_song().await {
-            osc::send_message_to_chat(&song.info);
-        }
-        sleep(Duration::from_secs(2)).await;
     }
 }
 

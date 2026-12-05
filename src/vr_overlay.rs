@@ -19,7 +19,7 @@ use std::ffi::CString;
 use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -131,6 +131,10 @@ pub struct Overview {
     pub weather_place: String,
     pub weather_desc: String,
     pub track: Option<crate::chatbox::Track>,
+    /// Where transport buttons go (the source being shown).
+    pub source: crate::player::Source,
+    /// Cover of the playing track (key changes per track).
+    pub art: Option<(String, std::sync::Arc<RgbaImage>)>,
     pub world: String,
     pub user: String,
     pub friends_online: usize,
@@ -156,6 +160,7 @@ impl Overview {
             (t.position_s as u64).hash(&mut h);
             (t.duration_s as u64).hash(&mut h);
         }
+        self.art.as_ref().map(|a| &a.0).hash(&mut h);
         self.world.hash(&mut h);
         self.user.hash(&mut h);
         self.friends_online.hash(&mut h);
@@ -207,17 +212,6 @@ pub fn status() -> String {
 }
 fn set_status(s: String) {
     *STATUS.lock().unwrap() = s;
-}
-
-/// Run a Spotify control async fn on a throwaway tokio runtime (matches app.rs).
-fn spawn_async<F>(fut_fn: F)
-where
-    F: FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> + Send + 'static,
-{
-    thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(fut_fn());
-    });
 }
 
 /// Grab the raw IVROverlay function table. Must be called after `openvr::init`.
@@ -317,7 +311,7 @@ fn run_session() {
     let mut section = Section::Home;
     let mut hover: Option<(f32, f32)> = None;
     let mut hits: Vec<Hit> = Vec::new();
-    let mut last_sig: Option<(u8, i32, u64, i32, bool)> = None;
+    let mut last_sig: Option<(u8, i32, u64, i32, bool, u64)> = None;
     let mut last_anchor: Option<(u8, u32)> = None;
     let mut last_main_vis = false;
     let mut dash_hover: Option<(f32, f32)> = None;
@@ -441,11 +435,15 @@ fn run_session() {
                 if let Some(h) = hits.iter().find(|h| h.contains(cx, cy)) {
                     match h.action {
                         Action::Switch(s) => section = s,
-                        Action::SpotifyPrev => spawn_async(|| Box::pin(crate::rspotify::prev_track())),
-                        Action::SpotifyNext => spawn_async(|| Box::pin(crate::rspotify::next_track())),
-                        Action::SpotifyToggle => {
+                        Action::SpotifyPrev | Action::SpotifyNext | Action::SpotifyToggle => {
+                            use crate::player::Cmd;
                             let playing = data.track.as_ref().map_or(false, |t| t.playing);
-                            spawn_async(move || Box::pin(crate::rspotify::toggle_playback(playing)));
+                            let cmd = match h.action {
+                                Action::SpotifyPrev => Cmd::Prev,
+                                Action::SpotifyNext => Cmd::Next,
+                                _ => Cmd::TogglePlay,
+                            };
+                            crate::player::send(data.source, cmd, playing);
                         }
                         Action::SendTrackChatbox => {
                             if !data.chatbox_text.is_empty() {
@@ -476,15 +474,24 @@ fn run_session() {
             let hovered_idx = hover
                 .and_then(|(x, y)| hits.iter().position(|h| h.contains(x, y)))
                 .map(|i| i as i32).unwrap_or(-1);
+            // Live visualizer only while the Music page shows a playing track.
+            let vis = (section == Section::Music && data.track.as_ref().map_or(false, |t| t.playing))
+                .then(crate::loopback::visualizer_spectrum);
+            let vis_sig = vis.map_or(0, |b| {
+                let mut h = DefaultHasher::new();
+                b.iter().for_each(|v| ((v * 40.0) as u8).hash(&mut h));
+                h.finish()
+            });
             let sig = (
                 section as u8,
                 hovered_idx,
                 data.hash_u64(),
                 crate::playspace::applied_mm(),
                 crate::playspace::connected(),
+                vis_sig,
             );
             if last_sig != Some(sig) {
-                let (img, new_hits) = render(section, hover, &data);
+                let (img, new_hits) = render(section, hover, &data, vis.as_ref());
                 hits = new_hits;
                 let (w, h) = (img.width(), img.height());
                 let mut raw = img.into_raw();
@@ -749,6 +756,10 @@ impl Canvas {
             return;
         }
         let px = self.img.get_pixel_mut(x as u32, y as u32);
+        if a >= 0.999 {
+            *px = image::Rgba([c[0], c[1], c[2], 255]);
+            return;
+        }
         let da = px[3] as f32 / 255.0;
         let oa = a + da * (1.0 - a);
         for i in 0..3 {
@@ -783,6 +794,65 @@ impl Canvas {
             let d = (ix as f32 + 0.5 - rad).hypot(iy as f32 + 0.5 - rad) - rad;
             let a = (0.5 - d).clamp(0.0, 1.0) * px[3] as f32 / 255.0;
             self.blend(x as i32 + ix as i32, y as i32 + iy as i32, [px[0], px[1], px[2]], a);
+        }
+    }
+
+    /// `img` scaled into `r` with rounded corners (resized copies are cached
+    /// per key, since the panel redraws often while music plays).
+    fn image(&mut self, key: &str, img: &RgbaImage, r: R, radius: f32) {
+        static CACHE: Mutex<Vec<(String, u32, Arc<RgbaImage>)>> = Mutex::new(Vec::new());
+        let size = r.w.round() as u32;
+        let scaled = {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.iter().find(|(k, s, _)| k == key && *s == size) {
+                Some((_, _, i)) => i.clone(),
+                None => {
+                    // Centre square crop, so video thumbnails aren't squashed.
+                    let side = img.width().min(img.height());
+                    let crop = image::imageops::crop_imm(img, (img.width() - side) / 2, (img.height() - side) / 2, side, side);
+                    let i = Arc::new(image::imageops::resize(&*crop, size, size, image::imageops::FilterType::Triangle));
+                    cache.push((key.to_string(), size, i.clone()));
+                    if cache.len() > 4 {
+                        cache.remove(0);
+                    }
+                    i
+                }
+            }
+        };
+        let rad = radius.min(r.w / 2.0);
+        let (hx, hy) = (r.w / 2.0 - rad, r.h / 2.0 - rad);
+        for (ix, iy, px) in scaled.enumerate_pixels() {
+            let (x, y) = (r.x + ix as f32 + 0.5, r.y + iy as f32 + 0.5);
+            let qx = (x - r.cx()).abs() - hx;
+            let qy = (y - r.cy()).abs() - hy;
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+            let a = (0.5 - d).clamp(0.0, 1.0) * px[3] as f32 / 255.0;
+            self.blend(r.x as i32 + ix as i32, r.y as i32 + iy as i32, [px[0], px[1], px[2]], a);
+        }
+    }
+
+    /// Cover art, or a note on a tile when there is none.
+    fn cover(&mut self, o: &Overview, r: R, radius: f32) {
+        match &o.art {
+            Some((key, img)) => self.image(key, img, r, radius),
+            None => {
+                let (c, m) = (self.p.hover, self.p.muted);
+                self.rect(r, radius, c);
+                self.text_center(r.cx(), r.cy(), r.h * 0.38, m, "\u{F075A}");
+            }
+        }
+    }
+
+    /// Spectrum bars filling `r`.
+    fn bars(&mut self, r: R, bins: &[f32; 32]) {
+        let n = bins.len() as f32;
+        let gap = 5.0;
+        let bw = (r.w - gap * (n - 1.0)) / n;
+        let (a, b) = (self.p.accent, mix(self.p.accent, self.p.text, 0.55));
+        for (i, v) in bins.iter().enumerate() {
+            let h = (v.clamp(0.0, 1.0).sqrt() * r.h).max(4.0);
+            let c = mix(a, b, i as f32 / (n - 1.0));
+            self.rect(R::new(r.x + i as f32 * (bw + gap), r.y + r.h - h, bw, h), bw / 2.0, c);
         }
     }
 
@@ -963,7 +1033,7 @@ fn render_dash(hover: Option<(f32, f32)>, theme: ThemeId) -> (RgbaImage, Vec<Hit
 const TOP: f32 = 124.0; // content starts below the page header
 const BOTTOM: f32 = PANEL_H as f32 - 28.0;
 
-fn render(section: Section, hover: Option<(f32, f32)>, o: &Overview) -> (RgbaImage, Vec<Hit>) {
+fn render(section: Section, hover: Option<(f32, f32)>, o: &Overview, vis: Option<&[f32; 32]>) -> (RgbaImage, Vec<Hit>) {
     let mut cv = Canvas::new(PANEL_W, PANEL_H, hover, o.theme);
     let (w, h) = (PANEL_W as f32, PANEL_H as f32);
     let (bg, rail, text, dim) = (cv.p.bg, cv.p.rail, cv.p.text, cv.p.dim);
@@ -1001,7 +1071,7 @@ fn render(section: Section, hover: Option<(f32, f32)>, o: &Overview) -> (RgbaIma
     let cw = w - x0 - 28.0;
     let (title, sub) = match section {
         Section::Home => ("Home", if o.date.is_empty() { "" } else { o.date.as_str() }),
-        Section::Music => ("Music", "Controls Spotify"),
+        Section::Music => ("Music", "Spotify or any app on your PC"),
         Section::Height => ("Height", "Move yourself and your avatar up or down"),
         Section::Apps => ("Apps", "Running on your PC"),
     };
@@ -1010,7 +1080,7 @@ fn render(section: Section, hover: Option<(f32, f32)>, o: &Overview) -> (RgbaIma
 
     match section {
         Section::Home => home(&mut cv, o, x0, cw),
-        Section::Music => music(&mut cv, o, x0, cw),
+        Section::Music => music(&mut cv, o, x0, cw, vis),
         Section::Height => height(&mut cv, x0, cw),
         Section::Apps => apps(&mut cv, o, x0, cw),
     }
@@ -1044,12 +1114,15 @@ fn home(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
     cv.rect(r, 20.0, bg);
     match &o.track {
         Some(t) => {
+            cv.cover(o, R::new(r.x + 18.0, r.y + 18.0, 100.0, 100.0), 12.0);
+            let x = r.x + 136.0;
+            let w = r.x + r.w - 24.0 - x;
             let (c, label) = if t.playing { (accent, "NOW PLAYING") } else { (muted, "PAUSED") };
-            cv.overline(r.x + 24.0, r.y + 30.0, c, label);
-            cv.text_fit(r.x + 24.0, r.y + 62.0, 25.0, text, &t.title, r.w - 48.0);
-            cv.text_fit(r.x + 24.0, r.y + 92.0, 18.0, dim, &t.artist, r.w - 48.0);
+            cv.overline(x, r.y + 30.0, c, label);
+            cv.text_fit(x, r.y + 62.0, 25.0, text, &t.title, w);
+            cv.text_fit(x, r.y + 92.0, 18.0, dim, &t.artist, w);
             let frac = if t.duration_s > 0.0 { (t.position_s / t.duration_s) as f32 } else { 0.0 };
-            cv.progress(R::new(r.x + 24.0, r.y + 114.0, r.w - 48.0, 6.0), frac);
+            cv.progress(R::new(x, r.y + 114.0, w, 6.0), frac);
         }
         None => {
             cv.overline(r.x + 24.0, r.y + 30.0, muted, "MUSIC");
@@ -1071,41 +1144,55 @@ fn home(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
     }
 }
 
-fn music(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32) {
-    let (card, text, dim, muted, accent) = (cv.p.card, cv.p.text, cv.p.dim, cv.p.muted, cv.p.accent);
-    let r = R::new(x0, TOP, cw, 230.0);
-    cv.rect(r, 20.0, card);
+fn music(cv: &mut Canvas, o: &Overview, x0: f32, cw: f32, vis: Option<&[f32; 32]>) {
+    let (text, dim, muted, accent) = (cv.p.text, cv.p.dim, cv.p.muted, cv.p.accent);
+    // Card tinted with the cover's colour.
+    let card = match &o.art {
+        Some((_, img)) => mix(cv.p.card, crate::player::average_color(img), 0.22),
+        None => cv.p.card,
+    };
+    let r = R::new(x0, TOP, cw, 268.0);
+    cv.rect(r, 24.0, card);
+    let art = R::new(r.x + 19.0, r.y + 19.0, 230.0, 230.0);
+    cv.cover(o, art, 16.0);
+    let tx = art.x + art.w + 26.0;
+    let tw = r.x + r.w - 26.0 - tx;
     let playing = o.track.as_ref().map_or(false, |t| t.playing);
     match &o.track {
         Some(t) => {
             let (c, label) = if t.playing { (accent, "NOW PLAYING") } else { (muted, "PAUSED") };
-            cv.overline(r.x + 28.0, r.y + 34.0, c, label);
-            cv.text_fit(r.x + 28.0, r.y + 80.0, 34.0, text, &t.title, r.w - 56.0);
-            cv.text_fit(r.x + 28.0, r.y + 122.0, 21.0, dim, &t.artist, r.w - 56.0);
+            cv.overline(tx, r.y + 40.0, c, label);
+            cv.text_fit(tx, r.y + 82.0, 32.0, text, &t.title, tw);
+            cv.text_fit(tx, r.y + 118.0, 20.0, dim, &t.artist, tw);
+            cv.bars(R::new(tx, r.y + 140.0, tw, 56.0), vis.unwrap_or(&[0.0; 32]));
             let frac = if t.duration_s > 0.0 { (t.position_s / t.duration_s) as f32 } else { 0.0 };
-            cv.progress(R::new(r.x + 28.0, r.y + 166.0, r.w - 56.0, 8.0), frac);
-            cv.text(r.x + 28.0, r.y + 200.0, 16.0, muted, &fmt_s(t.position_s));
-            cv.text_right(r.x + r.w - 28.0, r.y + 200.0, 16.0, muted, &fmt_s(t.duration_s));
+            cv.progress(R::new(tx, r.y + 212.0, tw, 8.0), frac);
+            cv.text(tx, r.y + 242.0, 16.0, muted, &fmt_s(t.position_s));
+            cv.text_right(tx + tw, r.y + 242.0, 16.0, muted, &fmt_s(t.duration_s));
         }
         None => {
-            cv.overline(r.x + 28.0, r.y + 34.0, muted, "MUSIC");
-            cv.text(r.x + 28.0, r.y + 80.0, 30.0, dim, "Nothing playing");
-            cv.text(r.x + 28.0, r.y + 120.0, 18.0, muted, "Start Spotify and it shows up here.");
+            cv.overline(tx, r.y + 40.0, muted, "MUSIC");
+            cv.text(tx, r.y + 90.0, 30.0, dim, "Nothing playing");
+            cv.text_fit(tx, r.y + 128.0, 18.0, muted, "Play something in Spotify or any app.", tw);
         }
     }
 
     // Transport.
-    let (cx, cy) = (x0 + cw / 2.0, TOP + 230.0 + 24.0 + 56.0);
-    cv.icon_button(cx - 140.0, cy, 44.0, Action::SpotifyPrev, Kind::Plain, "\u{F04AE}");
-    cv.icon_button(cx, cy, 56.0, Action::SpotifyToggle, Kind::Accent, if playing { "\u{F03E4}" } else { "\u{F040A}" });
-    cv.icon_button(cx + 140.0, cy, 44.0, Action::SpotifyNext, Kind::Plain, "\u{F04AD}");
+    let (cx, cy) = (x0 + cw / 2.0, TOP + 268.0 + 20.0 + 44.0);
+    cv.icon_button(cx - 132.0, cy, 38.0, Action::SpotifyPrev, Kind::Plain, "\u{F04AE}");
+    cv.icon_button(cx, cy, 46.0, Action::SpotifyToggle, Kind::Accent, if playing { "\u{F03E4}" } else { "\u{F040A}" });
+    cv.icon_button(cx + 132.0, cy, 38.0, Action::SpotifyNext, Kind::Plain, "\u{F04AD}");
 
     // Chatbox.
-    let r = R::new(x0, BOTTOM - 102.0, cw, 64.0);
-    cv.button(r, Action::SendTrackChatbox, Kind::Plain, 20.0, "\u{F0B79}  Send to VRChat chatbox");
+    let r = R::new(x0, BOTTOM - 70.0, cw, 64.0);
     let preview = o.chatbox_text.lines().next().unwrap_or("");
-    if !preview.is_empty() {
-        cv.text_fit(x0 + 8.0, BOTTOM - 16.0, 16.0, muted, preview, cw - 16.0);
+    if preview.is_empty() {
+        cv.button(r, Action::SendTrackChatbox, Kind::Plain, 20.0, "\u{F0B79}  Send to VRChat chatbox");
+    } else {
+        let fg = cv.button_bg(r, 18.0, Action::SendTrackChatbox, Kind::Plain);
+        let w = cv.text(r.x + 22.0, r.cy(), 20.0, fg, "\u{F0B79}  Send to chatbox");
+        let x = r.x + 22.0 + w + 18.0;
+        cv.text_fit(x, r.cy(), 17.0, muted, preview, r.x + r.w - 22.0 - x);
     }
 }
 
@@ -1191,9 +1278,27 @@ mod tests {
             world: "The Black Cat · Group Public".into(),
             user: "Aayuri".into(),
             friends_online: 12,
+            source: Default::default(),
+            art: Some(("k".into(), std::sync::Arc::new(image::RgbaImage::from_fn(300, 300, |x, y| {
+                image::Rgba([(x * 255 / 300) as u8, 90, (y * 255 / 300) as u8, 255])
+            })))),
             apps: (1..=20).map(|i| format!("App number {i}.exe")).collect(),
             chatbox_text: "♪ Song — Artist".into(),
         }
+    }
+
+    /// Music page redraws ~25×/s while the visualizer runs; keep it cheap.
+    /// Run with `cargo test --release -- --ignored render_speed --nocapture`.
+    #[test]
+    #[ignore]
+    fn render_speed() {
+        let o = sample();
+        let vis = [0.5f32; 32];
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = render(Section::Music, None, &o, Some(&vis));
+        }
+        eprintln!("music page: {:.1} ms/frame", t0.elapsed().as_secs_f64() * 1000.0 / 20.0);
     }
 
     /// Every click target lies inside the panel and none overlap, so a laser
@@ -1201,16 +1306,17 @@ mod tests {
     #[test]
     fn panels_have_disjoint_in_bounds_targets() {
         let o = sample();
+        let vis: [f32; 32] = std::array::from_fn(|i| ((i as f32 * 0.7).sin() * 0.5 + 0.5) * (1.0 - i as f32 / 40.0));
         let dir = std::env::temp_dir();
         let mut pages: Vec<(String, (RgbaImage, Vec<Hit>), (f32, f32))> = NAV
             .iter()
-            .map(|(s, _, l)| (format!("vr_{l}"), render(*s, Some((120.0, 200.0)), &o), (PANEL_W as f32, PANEL_H as f32)))
+            .map(|(s, _, l)| (format!("vr_{l}"), render(*s, Some((120.0, 200.0)), &o, Some(&vis)), (PANEL_W as f32, PANEL_H as f32)))
             .collect();
         pages.push(("vr_dash".into(), render_dash(Some((300.0, 200.0)), o.theme), (DASH_W as f32, DASH_H as f32)));
         for theme in [ThemeId::Paper, ThemeId::Chocola] {
             let mut o2 = sample();
             o2.theme = theme;
-            pages.push((format!("vr_home_{theme:?}"), render(Section::Home, None, &o2), (PANEL_W as f32, PANEL_H as f32)));
+            pages.push((format!("vr_home_{theme:?}"), render(Section::Home, None, &o2, None), (PANEL_W as f32, PANEL_H as f32)));
         }
         for (name, (img, hits), (w, h)) in &pages {
             img.save(dir.join(format!("{name}.png"))).unwrap();

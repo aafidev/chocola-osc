@@ -26,6 +26,11 @@ use windows::Win32::System::Com::{
 };
 
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Last time (ms since START) a visualizer asked for the spectrum. Capture
+/// also runs while this is recent, without sending OSC.
+static VIS_WANTED_MS: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+const VIS_LINGER_MS: u64 = 1500;
 /// Current 0..1 amplitude, stored as f32 bits for the UI meter.
 static LEVEL_BITS: AtomicU32 = AtomicU32::new(0);
 static SESSION_GEN: AtomicU64 = AtomicU64::new(1);
@@ -34,6 +39,11 @@ static PACKETS: AtomicU64 = AtomicU64::new(0);
 // ── Spectrum visualizer + Auto Tune state (UI reads these) ────────────────
 /// Live spectrum: 32 log-spaced bins 0..1, smoothed for the visualizer.
 static SPECTRUM: LazyLock<Mutex<[f32; 32]>> = LazyLock::new(|| Mutex::new([0.0; 32]));
+/// Visualizer copy of the spectrum normalised to its recent peak, so bars
+/// fill the height at any playback volume. (bins, running peak)
+static VIS: Mutex<([f32; 32], f32)> = Mutex::new(([0.0; 32], 0.0));
+/// Peaks below this are treated as silence rather than amplified.
+const VIS_FLOOR: f32 = 0.004;
 /// Final per-band drive values being sent to VRChat (for the band meters).
 static BAND_OUT: LazyLock<Mutex<[f32; 4]>> = LazyLock::new(|| Mutex::new([0.0; 4]));
 /// Auto Tune enable + learned adaptive gains.
@@ -63,8 +73,29 @@ fn autotune_apply(p: &AudioPreset) -> ([f32; 4], f32) {
     )
 }
 
+fn now_ms() -> u64 {
+    START.elapsed().as_millis() as u64
+}
+
+/// Spectrum for a music visualizer (32 bins, 0..1, smoothed). Calling this
+/// keeps loopback capture running for a moment even when Shader Audio OSC is
+/// off, so a visualizer only costs anything while it's on screen.
+pub fn visualizer_spectrum() -> [f32; 32] {
+    VIS_WANTED_MS.store(now_ms().max(1), Ordering::Relaxed);
+    VIS.lock().map(|v| v.0).unwrap_or([0.0; 32])
+}
+
+/// Capture runs for Shader Audio OSC or a visible visualizer.
+fn capture_wanted() -> bool {
+    ENABLED.load(Ordering::Relaxed) || {
+        let w = VIS_WANTED_MS.load(Ordering::Relaxed);
+        w != 0 && now_ms().saturating_sub(w) < VIS_LINGER_MS
+    }
+}
+
 /// 32 log-spaced spectrum bins from an FFT magnitude buffer (128 linear bins
-/// folded down), scaled for display. Written by the capture thread ~60 Hz.
+/// folded down). Written by the capture thread ~60 Hz: rises quickly, falls
+/// smoothly, so bars move like a real analyzer instead of flickering.
 pub fn publish_spectrum(mags: &[f32]) {
     if let Ok(mut s) = SPECTRUM.lock() {
         for (i, slot) in s.iter_mut().enumerate() {
@@ -78,7 +109,16 @@ pub fn publish_spectrum(mags: &[f32]) {
             for k in lo..hi.min(mags.len()) {
                 mx = mx.max(mags[k]);
             }
-            *slot = mx;
+            *slot = if mx > *slot { *slot + (mx - *slot) * 0.6 } else { *slot * 0.86 + mx * 0.14 };
+        }
+        if let Ok(mut vis) = VIS.lock() {
+            // Running peak falls by half in ~2 s at 60 Hz.
+            let peak = s.iter().cloned().fold(0.0, f32::max).max(vis.1 * 0.994);
+            vis.1 = peak;
+            let scale = 1.0 / peak.max(VIS_FLOOR);
+            for (o, v) in vis.0.iter_mut().zip(s.iter()) {
+                *o = (v * scale).min(1.0);
+            }
         }
     }
 }
@@ -627,7 +667,7 @@ pub fn spawn() {
 
 fn capture_thread() {
     loop {
-        if !ENABLED.load(Ordering::Relaxed) {
+        if !capture_wanted() {
             LEVEL_BITS.store(0, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -759,7 +799,7 @@ unsafe fn run_session_inner() -> windows::core::Result<()> {
     let mut sample_buf: Vec<f32> = Vec::with_capacity(FFT_N * 4);
     let mut owned: Vec<u8> = Vec::new();
 
-    while ENABLED.load(Ordering::Relaxed) && SESSION_GEN.load(Ordering::Relaxed) == gen {
+    while capture_wanted() && SESSION_GEN.load(Ordering::Relaxed) == gen {
         let mut data: *mut u8 = std::ptr::null_mut();
         let mut frames: u32 = 0;
         let mut flags: u32 = 0;
@@ -874,8 +914,11 @@ unsafe fn run_session_inner() -> windows::core::Result<()> {
                     if let Ok(mut bo) = BAND_OUT.lock() {
                         *bo = bands;
                     }
-                    if let Some(ref sock) = socket {
-                        send_all(sock, amp, rms.max(amp * 0.5), bands);
+                    // Visualizer-only capture must not drive the avatar.
+                    if ENABLED.load(Ordering::Relaxed) {
+                        if let Some(ref sock) = socket {
+                            send_all(sock, amp, rms.max(amp * 0.5), bands);
+                        }
                     }
                 }
             }
@@ -892,6 +935,12 @@ unsafe fn run_session_inner() -> windows::core::Result<()> {
     let _ = client.Stop();
     CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
     LEVEL_BITS.store(0, Ordering::Relaxed);
+    if let Ok(mut sp) = SPECTRUM.lock() {
+        *sp = [0.0; 32];
+    }
+    if let Ok(mut vis) = VIS.lock() {
+        *vis = ([0.0; 32], 0.0);
+    }
     if let Some(ref sock) = socket {
         send_amp(sock, 0.0);
     }

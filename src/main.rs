@@ -5,6 +5,7 @@ mod rspotify;
 mod ytdl;
 mod weather;
 mod media;
+mod player;
 mod vrchat_api;
 mod vr_overlay;
 mod playspace;

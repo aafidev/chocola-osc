@@ -21,10 +21,18 @@ use std::path::PathBuf;
 
 
 #[derive(PartialEq, Copy, Clone)]
-pub enum SpotifyTab {
-    NowPlaying,
+pub enum LibraryTab {
     Search,
     Playlists,
+}
+
+/// Cover of the playing track: sharp texture for the player, a tiny one
+/// that stretches into a soft blurred backdrop, and the RGBA for SteamVR.
+struct NowArt {
+    key: String,
+    tex: egui::TextureHandle,
+    backdrop: egui::TextureHandle,
+    rgba: std::sync::Arc<image::RgbaImage>,
 }
 
 #[derive(PartialEq, Copy, Clone)]
@@ -38,8 +46,7 @@ pub enum MenuSection {
     Home,
     Apps,
     Joystick,
-    Spotify,
-    MediaSession,
+    Music,
     Clock,
     YtDl,
     VRChat,
@@ -56,8 +63,7 @@ impl MenuSection {
             MenuSection::Home => "Home",
             MenuSection::VRChat => "VRChat",
             MenuSection::Chatbox => "Chatbox",
-            MenuSection::Spotify => "Spotify",
-            MenuSection::MediaSession => "Media",
+            MenuSection::Music => "Music",
             MenuSection::Playspace => "Playspace",
             MenuSection::ShaderAudio => "Shader Audio",
             MenuSection::Joystick => "Joystick",
@@ -74,8 +80,7 @@ impl MenuSection {
             MenuSection::Home => "󰋜",
             MenuSection::VRChat => "󰡉",
             MenuSection::Chatbox => "󰍩",
-            MenuSection::Spotify => "󰓇",
-            MenuSection::MediaSession => "󰝚",
+            MenuSection::Music => "󰝚",
             MenuSection::Playspace => "󰹹",
             MenuSection::ShaderAudio => "󰎈",
             MenuSection::Joystick => "󰊖",
@@ -91,8 +96,8 @@ impl MenuSection {
 const NAV_GROUPS: &[(&str, &[MenuSection])] = &[
     ("", &[MenuSection::Home]),
     ("SOCIAL", &[MenuSection::VRChat, MenuSection::Chatbox]),
-    ("MUSIC", &[MenuSection::Spotify, MenuSection::MediaSession]),
-    ("VR", &[MenuSection::Playspace, MenuSection::ShaderAudio, MenuSection::Joystick]),
+    ("MUSIC", &[MenuSection::Music, MenuSection::ShaderAudio]),
+    ("VR", &[MenuSection::Playspace, MenuSection::Joystick]),
     ("TOOLS", &[MenuSection::Apps, MenuSection::Clock, MenuSection::YtDl]),
 ];
 
@@ -133,10 +138,11 @@ pub struct AppMonitor {
     pub selected_section: MenuSection,
 
     pub spotify_authenticated: bool,
-    pub spotify_osc_running: bool,
-    pub spotify_osc_stop: Option<std::sync::mpsc::Sender<()>>,
 
     pub spotify_now_playing: Option<crate::rspotify::NowPlayingInfo>,
+    /// When the last Spotify / media poll arrived (positions advance from it).
+    spotify_polled_at: Instant,
+    media_polled_at: Instant,
     spotify_update_receiver: Option<std::sync::mpsc::Receiver<Option<crate::rspotify::NowPlayingInfo>>>,
 
     pub youtube_url: String,
@@ -220,13 +226,22 @@ pub struct AppMonitor {
     vrchat_action_status: String,
 
     // Spotify extended state
-    pub spotify_tab: SpotifyTab,
-    pub spotify_progress_ms: u64,
-    pub spotify_duration_ms: u64,
-    pub spotify_is_playing: bool,
-    pub spotify_album_art: Option<egui::TextureHandle>,
-    spotify_album_art_url: String,
-    spotify_art_receiver: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    library_tab: LibraryTab,
+    /// Search fires this long after the last keystroke.
+    search_due: Option<Instant>,
+    search_sent: String,
+    open_playlist: Option<crate::rspotify::PlaylistInfo>,
+    track_filter: String,
+    covers: crate::player::Covers,
+    /// List covers by URL (64 px) / playlist covers (160 px).
+    cover_tex: std::collections::HashMap<String, egui::TextureHandle>,
+    cover_pending: std::collections::HashSet<String>,
+    now_art: Option<NowArt>,
+    now_art_requested: String,
+    vis_peaks: [f32; 32],
+    playlists_loaded: bool,
+    /// Progress-bar drag in progress (0..1).
+    seek_drag: Option<f32>,
 
     pub spotify_search_query: String,
     pub spotify_search_results: Vec<crate::rspotify::TrackResult>,
@@ -237,7 +252,6 @@ pub struct AppMonitor {
     spotify_playlists_receiver: Option<std::sync::mpsc::Receiver<Vec<crate::rspotify::PlaylistInfo>>>,
     pub spotify_playlist_tracks: Vec<crate::rspotify::TrackResult>,
     spotify_playlist_tracks_receiver: Option<std::sync::mpsc::Receiver<Vec<crate::rspotify::TrackResult>>>,
-    pub spotify_selected_playlist_name: String,
 
     // Media Session (Windows SMTC)
     pub media_info: Option<crate::media::MediaInfo>,
@@ -647,10 +661,10 @@ impl Default for AppMonitor {
             selected_section: MenuSection::Home,
 
             spotify_authenticated: false,
-            spotify_osc_running: false,
-            spotify_osc_stop: None,
 
             spotify_now_playing: None,
+            spotify_polled_at: Instant::now(),
+            media_polled_at: Instant::now(),
             spotify_update_receiver: Some(spotify_update_receiver),
 
             youtube_url: String::new(),
@@ -723,13 +737,19 @@ impl Default for AppMonitor {
             vrchat_note_edit: String::new(),
             vrchat_action_status: String::new(),
 
-            spotify_tab: SpotifyTab::NowPlaying,
-            spotify_progress_ms: 0,
-            spotify_duration_ms: 0,
-            spotify_is_playing: false,
-            spotify_album_art: None,
-            spotify_album_art_url: String::new(),
-            spotify_art_receiver: None,
+            library_tab: LibraryTab::Search,
+            search_due: None,
+            search_sent: String::new(),
+            open_playlist: None,
+            track_filter: String::new(),
+            covers: crate::player::Covers::new(),
+            cover_tex: std::collections::HashMap::new(),
+            cover_pending: std::collections::HashSet::new(),
+            now_art: None,
+            now_art_requested: String::new(),
+            vis_peaks: [0.0; 32],
+            playlists_loaded: false,
+            seek_drag: None,
             spotify_search_query: String::new(),
             spotify_search_results: Vec::new(),
             spotify_search_receiver: None,
@@ -738,7 +758,6 @@ impl Default for AppMonitor {
             spotify_playlists_receiver: None,
             spotify_playlist_tracks: Vec::new(),
             spotify_playlist_tracks_receiver: None,
-            spotify_selected_playlist_name: String::new(),
 
             media_info: None,
             media_update_receiver: Some(media_receiver),
@@ -851,6 +870,8 @@ impl eframe::App for AppMonitor {
                 weather_place: self.weather_location.clone(),
                 weather_desc: self.weather_status.clone(),
                 track: self.current_track(),
+                source: self.now_playing().map(|n| n.source).unwrap_or_default(),
+                art: self.now_art.as_ref().map(|a| (a.key.clone(), a.rgba.clone())),
                 world,
                 user: if self.vrchat_vrc_logged_in { self.vrchat_vrc_display_name.clone() } else { String::new() },
                 friends_online: self.vrchat_vrc_friends.len(),
@@ -1077,63 +1098,19 @@ impl eframe::App for AppMonitor {
 
         if let Some(receiver) = &self.spotify_update_receiver {
             if let Ok(new_now_playing) = receiver.try_recv() {
-                if let Some(ref info) = new_now_playing {
-                    self.spotify_progress_ms = info.progress_ms;
-                    self.spotify_duration_ms = info.duration_ms;
-                    self.spotify_is_playing  = info.is_playing;
-
-                    // Trigger album art download when track changes
-                    let art_url = info.album_art_url.clone().unwrap_or_default();
-                    if !art_url.is_empty() && art_url != self.spotify_album_art_url {
-                        self.spotify_album_art_url = art_url.clone();
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.spotify_art_receiver = Some(rx);
-                        std::thread::spawn(move || {
-                            let result = reqwest::blocking::get(&art_url)
-                                .and_then(|r| r.bytes())
-                                .map(|b| b.to_vec())
-                                .map_err(|e| e.to_string());
-                            let _ = tx.send(result);
-                        });
-                    }
-                }
                 self.spotify_now_playing = new_now_playing;
+                self.spotify_polled_at = Instant::now();
             }
         }
-
-        // Album art — decode + load texture on main thread
-        if let Some(rx) = &self.spotify_art_receiver {
-            if let Ok(result) = rx.try_recv() {
-                self.spotify_art_receiver = None;
-                if let Ok(bytes) = result {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let resized = img
-                            .resize(160, 160, image::imageops::FilterType::Nearest)
-                            .to_rgba8();
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                            [resized.width() as usize, resized.height() as usize],
-                            resized.as_raw(),
-                        );
-                        self.spotify_album_art = Some(ctx.load_texture(
-                            "spotify_album_art",
-                            color_img,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                }
-            }
-        }
+        self.sync_covers(ctx);
+        self.tick_search();
 
         // Spotify search results
         if let Some(rx) = &self.spotify_search_receiver {
             if let Ok(results) = rx.try_recv() {
-                self.spotify_search_status = if results.is_empty() {
-                    "No results.".to_string()
-                } else {
-                    format!("{} results", results.len())
-                };
                 self.spotify_search_results = results;
                 self.spotify_search_receiver = None;
+                self.spotify_search_status.clear();
             }
         }
 
@@ -1184,6 +1161,7 @@ impl eframe::App for AppMonitor {
         if let Some(rx) = &self.media_update_receiver {
             if let Ok(info) = rx.try_recv() {
                 self.media_info = info;
+                self.media_polled_at = Instant::now();
             }
         }
 
@@ -1783,445 +1761,7 @@ impl eframe::App for AppMonitor {
                     }
 
                     // ── Spotify ───────────────────────────────────────────────
-                    MenuSection::Spotify => {
-                        ui.horizontal(|ui| {
-                            ui.label(section_heading(MenuSection::Spotify.title()));
-                            ui.add_space(2.0);
-                            ui.label(label_dim("Playback control and OSC track info."));
-                            if self.spotify_authenticated {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("󰆴 Disconnect").clicked() {
-                                        delete_spotify_token_cache();
-                                        self.spotify_authenticated = false;
-                                        self.spotify_album_art = None;
-                                        self.spotify_album_art_url.clear();
-                                        if self.spotify_osc_running {
-                                            if let Some(s) = self.spotify_osc_stop.take() { let _ = s.send(()); }
-                                            self.spotify_osc_running = false;
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        ui.add_space(8.0);
-
-                        if !self.spotify_authenticated {
-                            // ── Developer app keys (end users paste these) ─────
-                            card_frame().show(ui, |ui| {
-                                ui.label(
-                                    overline("SPOTIFY APP KEYS"),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(label_dim(
-                                    "Create a Spotify Developer app, then paste Client ID and Secret. Saved encrypted for this Windows user.",
-                                ));
-                                ui.add_space(8.0);
-
-                                ui.add_space(8.0);
-                                ui.label(label_dim("Client ID"));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.spotify_client_id)
-                                            .hint_text("Client ID")
-                                            .desired_width(ui.available_width()),
-                                    )
-                                    .changed()
-                                {
-                                    crate::secrets::set(
-                                        crate::secrets::SPOTIFY_CLIENT_ID,
-                                        &self.spotify_client_id,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.label(label_dim("Client Secret"));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.spotify_client_secret)
-                                            .password(true)
-                                            .hint_text("Client Secret")
-                                            .desired_width(ui.available_width()),
-                                    )
-                                    .changed()
-                                {
-                                    crate::secrets::set(
-                                        crate::secrets::SPOTIFY_CLIENT_SECRET,
-                                        &self.spotify_client_secret,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.label(label_dim("Redirect URI (must match the Spotify dashboard)"));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.spotify_redirect_uri)
-                                            .hint_text("http://127.0.0.1:8000/callback")
-                                            .desired_width(ui.available_width()),
-                                    )
-                                    .changed()
-                                {
-                                    crate::secrets::set(
-                                        crate::secrets::SPOTIFY_REDIRECT_URI,
-                                        &self.spotify_redirect_uri,
-                                    );
-                                }
-                                ui.add_space(8.0);
-                                if ui.button("Open Spotify Developer Dashboard").clicked() {
-                                    let _ = open::that("https://developer.spotify.com/dashboard");
-                                }
-                            });
-                            ui.add_space(10.0);
-
-                            // ── Not connected ──────────────────────────────────
-                            card_frame().show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new("Not connected")
-                                        .size(15.0)
-                                        .color(t().accent),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(label_dim(
-                                    "Connect your Spotify account to display now-playing info \
-                                     and send it to VRChat via OSC.",
-                                ));
-                                ui.add_space(12.0);
-                                if ui.button("󰌆  Authenticate with Spotify").clicked() {
-                                    std::thread::spawn(|| {
-                                        let rt = tokio::runtime::Runtime::new().unwrap();
-                                        let _ = rt.block_on(crate::rspotify::init_spotify());
-                                    });
-                                    // The modal only appears if auto-capture is
-                                    // unavailable (checked via the auth-needed channel).
-                                    self.spotify_authenticated = true;
-                                }
-                                ui.add_space(6.0);
-                                ui.label(label_dim(
-                                    "Tip: if controls stop working after adding new features, \
-                                     disconnect and re-authenticate to refresh scopes.",
-                                ));
-                            });
-                        } else {
-                            // ── Tab bar ────────────────────────────────────────
-                            ui.horizontal(|ui| {
-                                for (tab, label) in [
-                                    (SpotifyTab::NowPlaying, "  Now Playing"),
-                                    (SpotifyTab::Search,     "  Search"),
-                                    (SpotifyTab::Playlists,  "  Playlists"),
-                                ] {
-                                    let selected = self.spotify_tab == tab;
-                                    let fill = if selected {
-                                        egui::Color32::from_rgba_unmultiplied(30, 215, 96, 36)
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    };
-                                    let color = if selected {
-                                        egui::Color32::from_rgb(30, 215, 96)
-                                    } else {
-                                        t().text_dim
-                                    };
-                                    if ui.add(
-                                        egui::Button::new(egui::RichText::new(label).color(color).size(13.0))
-                                            .fill(fill)
-                                            .rounding(egui::Rounding::same(5.0)),
-                                    ).clicked() {
-                                        self.spotify_tab = tab;
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            match self.spotify_tab {
-                                // ── Now Playing ────────────────────────────────
-                                SpotifyTab::NowPlaying => {
-                                    egui::ScrollArea::vertical().show(ui, |ui| {
-                                        egui::Frame::none()
-                                            .fill(t().card)
-                                            .rounding(egui::Rounding::same(8.0))
-                                            .inner_margin(egui::Margin::same(14.0))
-                                            .stroke(egui::Stroke::new(1.0, t().border))
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    // Album art
-                                                    if let Some(ref tex) = self.spotify_album_art {
-                                                        ui.add(
-                                                            egui::Image::new(tex)
-                                                                .max_size(egui::vec2(100.0, 100.0))
-                                                                .rounding(egui::Rounding::same(6.0)),
-                                                        );
-                                                        ui.add_space(10.0);
-                                                    }
-
-                                                    ui.vertical(|ui| {
-                                                        if let Some(ref info) = self.spotify_now_playing {
-                                                            let status = if info.is_playing { "▶  PLAYING" } else { "⏸  PAUSED" };
-                                                            ui.label(
-                                                                egui::RichText::new(status)
-                                                                    .size(10.0)
-                                                                    .color(egui::Color32::from_rgb(30, 150, 70)),
-                                                            );
-                                                            ui.add_space(4.0);
-                                                            ui.label(
-                                                                egui::RichText::new(&info.song_name)
-                                                                    .size(18.0)
-                                                                    .strong()
-                                                                    .color(t().text),
-                                                            );
-                                                            ui.add_space(2.0);
-                                                            ui.label(
-                                                                egui::RichText::new(&info.artist)
-                                                                    .size(13.0)
-                                                                    .color(t().text_dim),
-                                                            );
-                                                        } else {
-                                                            ui.label(label_dim("Nothing playing."));
-                                                        }
-                                                    });
-                                                });
-
-                                                ui.add_space(10.0);
-
-                                                // Progress bar
-                                                let prog = if self.spotify_duration_ms > 0 {
-                                                    self.spotify_progress_ms as f32 / self.spotify_duration_ms as f32
-                                                } else { 0.0 };
-                                                ui.add(
-                                                    egui::ProgressBar::new(prog)
-                                                        .text(egui::RichText::new(format!(
-                                                            "{}  /  {}",
-                                                            fmt_ms(self.spotify_progress_ms),
-                                                            fmt_ms(self.spotify_duration_ms),
-                                                        )).size(12.0))
-                                                        .desired_width(ui.available_width()),
-                                                );
-
-                                                ui.add_space(10.0);
-
-                                                // Playback controls
-                                                ui.vertical_centered(|ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.add_space(10.0);
-                                                        if ui.add(egui::Button::new(
-                                                            egui::RichText::new("⏮").size(20.0)
-                                                        ).min_size(egui::vec2(44.0, 36.0))).clicked() {
-                                                            std::thread::spawn(|| {
-                                                                let rt = tokio::runtime::Runtime::new().unwrap();
-                                                                rt.block_on(crate::rspotify::prev_track());
-                                                            });
-                                                        }
-                                                        ui.add_space(6.0);
-                                                        let play_icon = if self.spotify_is_playing { "⏸" } else { "▶" };
-                                                        let is_playing = self.spotify_is_playing;
-                                                        if ui.add(egui::Button::new(
-                                                            egui::RichText::new(play_icon).size(22.0).color(egui::Color32::from_rgb(30, 215, 96))
-                                                        ).min_size(egui::vec2(50.0, 40.0))).clicked() {
-                                                            std::thread::spawn(move || {
-                                                                let rt = tokio::runtime::Runtime::new().unwrap();
-                                                                rt.block_on(crate::rspotify::toggle_playback(is_playing));
-                                                            });
-                                                        }
-                                                        ui.add_space(6.0);
-                                                        if ui.add(egui::Button::new(
-                                                            egui::RichText::new("⏭").size(20.0)
-                                                        ).min_size(egui::vec2(44.0, 36.0))).clicked() {
-                                                            std::thread::spawn(|| {
-                                                                let rt = tokio::runtime::Runtime::new().unwrap();
-                                                                rt.block_on(crate::rspotify::next_track());
-                                                            });
-                                                        }
-                                                    });
-                                                });
-                                            });
-
-                                        ui.add_space(10.0);
-
-                                        // OSC controls
-                                        card_frame().show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                let (osc_label, osc_color) = if self.spotify_osc_running {
-                                                    ("󰓛  Stop OSC", egui::Color32::from_rgb(220, 80, 80))
-                                                } else {
-                                                    ("󰓇  Start OSC", egui::Color32::from_rgb(30, 215, 96))
-                                                };
-                                                if ui.button(egui::RichText::new(osc_label).color(osc_color)).clicked() {
-                                                    if self.spotify_osc_running {
-                                                        if let Some(s) = self.spotify_osc_stop.take() { let _ = s.send(()); }
-                                                        self.spotify_osc_running = false;
-                                                    } else {
-                                                        let (tx, rx) = std::sync::mpsc::channel::<()>();
-                                                        self.spotify_osc_stop = Some(tx);
-                                                        self.spotify_osc_running = true;
-                                                        std::thread::spawn(move || {
-                                                            let rt = tokio::runtime::Runtime::new().unwrap();
-                                                            rt.block_on(crate::rspotify::start_spotify_osc_updates(rx));
-                                                        });
-                                                    }
-                                                }
-                                                if self.spotify_osc_running {
-                                                    ui.label(egui::RichText::new("●  active").size(12.0).color(egui::Color32::from_rgb(30, 215, 96)));
-                                                }
-                                            });
-                                        });
-                                    });
-                                }
-
-                                // ── Search ─────────────────────────────────────
-                                SpotifyTab::Search => {
-                                    card_frame().show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut self.spotify_search_query)
-                                                    .hint_text("Song, artist, album…")
-                                                    .desired_width(ui.available_width() - 80.0),
-                                            );
-                                            let enter = resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            let searching = self.spotify_search_receiver.is_some();
-                                            if (ui.add_enabled(
-                                                !searching,
-                                                egui::Button::new(if searching { "…" } else { "󰍉  Search" }),
-                                            ).clicked() || enter) && !searching {
-                                                let q = self.spotify_search_query.clone();
-                                                let (tx, rx) = std::sync::mpsc::channel();
-                                                self.spotify_search_receiver = Some(rx);
-                                                self.spotify_search_status = "Searching…".to_string();
-                                                self.spotify_search_results.clear();
-                                                std::thread::spawn(move || {
-                                                    let rt = tokio::runtime::Runtime::new().unwrap();
-                                                    let r = rt.block_on(crate::rspotify::search_tracks(&q, 20));
-                                                    let _ = tx.send(r);
-                                                });
-                                            }
-                                        });
-
-                                        if !self.spotify_search_status.is_empty() {
-                                            ui.add_space(4.0);
-                                            ui.label(label_dim(&self.spotify_search_status));
-                                        }
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                                        let mut play_uri: Option<String> = None;
-                                        for track in &self.spotify_search_results {
-                                            ui.horizontal(|ui| {
-                                                if ui.small_button("▶").on_hover_text("Play").clicked() {
-                                                    play_uri = Some(track.uri.clone());
-                                                }
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&track.name)
-                                                            .size(14.0)
-                                                            .color(t().text),
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{}  ·  {}",
-                                                            track.artist,
-                                                            fmt_ms(track.duration_ms)
-                                                        ))
-                                                        .size(12.0)
-                                                        .color(t().text_muted),
-                                                    );
-                                                });
-                                            });
-                                            ui.add(egui::Separator::default().spacing(4.0));
-                                        }
-                                        if let Some(uri) = play_uri {
-                                            std::thread::spawn(move || {
-                                                let rt = tokio::runtime::Runtime::new().unwrap();
-                                                rt.block_on(crate::rspotify::play_uri(&uri));
-                                            });
-                                        }
-                                    });
-                                }
-
-                                // ── Playlists ──────────────────────────────────
-                                SpotifyTab::Playlists => {
-                                    card_frame().show(ui, |ui| {
-                                        let loading = self.spotify_playlists_receiver.is_some();
-                                        if ui.add_enabled(
-                                            !loading,
-                                            egui::Button::new(if loading { "Loading…" } else { "  Load My Playlists" }),
-                                        ).clicked() && !loading {
-                                            let (tx, rx) = std::sync::mpsc::channel();
-                                            self.spotify_playlists_receiver = Some(rx);
-                                            self.spotify_playlist_tracks.clear();
-                                            std::thread::spawn(move || {
-                                                let rt = tokio::runtime::Runtime::new().unwrap();
-                                                let _ = tx.send(rt.block_on(crate::rspotify::get_user_playlists()));
-                                            });
-                                        }
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                                        let mut load_playlist: Option<(String, String)> = None;
-                                        for pl in &self.spotify_playlists {
-                                            ui.horizontal(|ui| {
-                                                if ui.small_button("⊞").on_hover_text("Load tracks").clicked() {
-                                                    load_playlist = Some((pl.id.clone(), pl.name.clone()));
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new(format!("{}  ({} tracks)", pl.name, pl.track_count))
-                                                        .size(14.0)
-                                                        .color(t().text),
-                                                );
-                                            });
-                                        }
-                                        if let Some((id, name)) = load_playlist {
-                                            self.spotify_selected_playlist_name = name;
-                                            self.spotify_playlist_tracks.clear();
-                                            let (tx, rx) = std::sync::mpsc::channel();
-                                            self.spotify_playlist_tracks_receiver = Some(rx);
-                                            std::thread::spawn(move || {
-                                                let rt = tokio::runtime::Runtime::new().unwrap();
-                                                let _ = tx.send(rt.block_on(crate::rspotify::get_playlist_tracks(&id)));
-                                            });
-                                        }
-                                    });
-
-                                    if !self.spotify_selected_playlist_name.is_empty() {
-                                        ui.add_space(6.0);
-                                        ui.label(label_dim(format!("Tracks — {}", self.spotify_selected_playlist_name)));
-                                        ui.add_space(4.0);
-
-                                        egui::ScrollArea::vertical().max_height(240.0).id_source("pl_tracks").show(ui, |ui| {
-                                            let mut play_uri: Option<String> = None;
-                                            for track in &self.spotify_playlist_tracks {
-                                                ui.horizontal(|ui| {
-                                                    if ui.small_button("▶").clicked() {
-                                                        play_uri = Some(track.uri.clone());
-                                                    }
-                                                    ui.vertical(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(&track.name)
-                                                                .size(14.0)
-                                                                .color(t().text),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{}  ·  {}",
-                                                                track.artist,
-                                                                fmt_ms(track.duration_ms)
-                                                            ))
-                                                            .size(12.0)
-                                                            .color(t().text_muted),
-                                                        );
-                                                    });
-                                                });
-                                                ui.add(egui::Separator::default().spacing(4.0));
-                                            }
-                                            if let Some(uri) = play_uri {
-                                                std::thread::spawn(move || {
-                                                    let rt = tokio::runtime::Runtime::new().unwrap();
-                                                    rt.block_on(crate::rspotify::play_uri(&uri));
-                                                });
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    MenuSection::Music => self.music_page(ui),
 
                     // ── Clock ─────────────────────────────────────────────────
                     MenuSection::Clock => {
@@ -2258,142 +1798,6 @@ impl eframe::App for AppMonitor {
                                 let time = Local::now().format("%H:%M:%S").to_string();
                                 send_message_to_chat(&format!("🕒 {}", time));
                                 self.last_clock_send = now;
-                            }
-                        }
-                    }
-
-                    // ── Media Session ─────────────────────────────────────────
-                    MenuSection::MediaSession => {
-                        ui.label(section_heading(MenuSection::MediaSession.title()));
-                        ui.add_space(2.0);
-                        ui.label(label_dim("Windows media session, forwarded to VRChat."));
-                        ui.add_space(10.0);
-
-                        match &self.media_info {
-                            Some(m) => {
-                                // Playback card
-                                let card_fill = if m.is_playing {
-                                    t().card
-                                } else {
-                                    t().card
-                                };
-                                egui::Frame::none()
-                                    .fill(card_fill)
-                                    .rounding(egui::Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(16.0))
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        if m.is_playing {
-                                            t().accent_dim
-                                        } else {
-                                            t().border
-                                        },
-                                    ))
-                                    .show(ui, |ui| {
-                                        let status_text = if m.is_playing { "▶  PLAYING" } else { "⏸  PAUSED" };
-                                        let status_color = if m.is_playing {
-                                            t().accent
-                                        } else {
-                                            t().text_muted
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(status_text)
-                                                .size(10.0)
-                                                .color(status_color),
-                                        );
-                                        ui.add_space(8.0);
-
-                                        // Clone to avoid borrow issues
-                                        let title = m.title.clone();
-                                        let artist = m.artist.clone();
-                                        let album = m.album.clone();
-                                        let source = m.source_app.clone();
-
-                                        ui.label(
-                                            egui::RichText::new(&title)
-                                                .size(20.0)
-                                                .strong()
-                                                .color(t().text),
-                                        );
-                                        if !artist.is_empty() {
-                                            ui.add_space(3.0);
-                                            ui.label(
-                                                egui::RichText::new(&artist)
-                                                    .size(15.0)
-                                                    .color(t().text),
-                                            );
-                                        }
-                                        if !album.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(&album)
-                                                    .size(13.0)
-                                                    .color(t().text_dim),
-                                            );
-                                        }
-                                        ui.add_space(10.0);
-
-                                        // Progress bar + timestamp
-                                        let m_ref = self.media_info.as_ref().unwrap();
-                                        let progress = m_ref.progress();
-                                        let time_label = if m_ref.duration_secs > 0.0 {
-                                            format!(
-                                                "{}  /  {}",
-                                                m_ref.position_str(),
-                                                m_ref.duration_str()
-                                            )
-                                        } else {
-                                            m_ref.position_str()
-                                        };
-
-                                        ui.add(
-                                            egui::ProgressBar::new(progress)
-                                                .text(egui::RichText::new(&time_label).size(12.0))
-                                                .desired_width(ui.available_width()),
-                                        );
-
-                                        ui.add_space(6.0);
-                                        ui.label(label_dim(format!("via  {}", source)));
-                                    });
-
-                                ui.add_space(12.0);
-
-                                card_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui.button("󰚰  Send to VRChat").clicked() {
-                                            if let Some(tr) = self.media_track() {
-                                                let msg = crate::chatbox::render(&self.chatbox.template, &tr);
-                                                self.send_chatbox(msg, true);
-                                            }
-                                        }
-                                        if ui.button("󰍩  Customize chatbox").clicked() {
-                                            self.selected_section = MenuSection::Chatbox;
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.label(label_dim(if self.chatbox.live {
-                                        "Live chatbox is on: your template updates automatically."
-                                    } else {
-                                        "Sends your Chatbox template once."
-                                    }));
-                                });
-                            }
-                            None => {
-                                card_frame().show(ui, |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        ui.add_space(16.0);
-                                        ui.label(
-                                            egui::RichText::new("󰝛  Nothing playing")
-                                                .size(18.0)
-                                                .color(t().text_muted),
-                                        );
-                                        ui.add_space(6.0);
-                                        ui.label(label_dim(
-                                            "Play something in Spotify, YouTube Music, \
-                                             Windows Media Player, or any other app.",
-                                        ));
-                                        ui.add_space(16.0);
-                                    });
-                                });
                             }
                         }
                     }
@@ -3330,37 +2734,51 @@ impl eframe::App for AppMonitor {
     }
 }
 impl AppMonitor {
-    fn spotify_track(&self) -> Option<crate::chatbox::Track> {
-        let np = self.spotify_now_playing.as_ref()?;
-        if np.song_name.is_empty() {
-            return None;
-        }
-        Some(crate::chatbox::Track {
-            title: np.song_name.clone(),
-            artist: np.artist.clone(),
-            position_s: self.spotify_progress_ms as f64 / 1000.0,
-            duration_s: self.spotify_duration_ms as f64 / 1000.0,
-            playing: self.spotify_is_playing,
-        })
+    fn now_playing(&self) -> Option<crate::player::NowPlaying> {
+        use crate::player::{CoverSrc, NowPlaying, Source};
+        // Polls arrive every 2 s; advance positions locally so bars move smoothly.
+        let advance = |pos: f64, dur: f64, playing: bool, since: Instant| {
+            let p = if playing { pos + since.elapsed().as_secs_f64() } else { pos };
+            if dur > 0.0 { p.min(dur) } else { p }
+        };
+        let spotify = self.spotify_now_playing.as_ref().filter(|np| !np.song_name.is_empty()).map(|np| {
+            let dur = np.duration_ms as f64 / 1000.0;
+            NowPlaying {
+                track: crate::chatbox::Track {
+                    title: np.song_name.clone(),
+                    artist: np.artist.clone(),
+                    position_s: advance(np.progress_ms as f64 / 1000.0, dur, np.is_playing, self.spotify_polled_at),
+                    duration_s: dur,
+                    playing: np.is_playing,
+                },
+                album: np.album.clone(),
+                source: Source::Spotify,
+                app: "Spotify".into(),
+                uri: np.track_uri.clone(),
+                art: np.album_art_url.clone().map(|u| (format!("np:{u}"), CoverSrc::Url(u))),
+            }
+        });
+        let session = self.media_info.as_ref().filter(|m| !m.title.is_empty()).map(|m| NowPlaying {
+            track: crate::chatbox::Track {
+                title: m.title.clone(),
+                artist: m.artist.clone(),
+                position_s: advance(m.position_secs, m.duration_secs, m.is_playing, self.media_polled_at),
+                duration_s: m.duration_secs,
+                playing: m.is_playing,
+            },
+            album: m.album.clone(),
+            source: Source::Session,
+            app: m.app_name(),
+            uri: None,
+            art: m.thumbnail.clone().map(|b| {
+                (format!("np:{}\u{1}{}\u{1}{}\u{1}{}", m.source_app, m.title, m.artist, b.len()), CoverSrc::Bytes(b))
+            }),
+        });
+        crate::player::pick(spotify, session)
     }
 
-    fn media_track(&self) -> Option<crate::chatbox::Track> {
-        let m = self.media_info.as_ref()?;
-        if m.title.is_empty() {
-            return None;
-        }
-        Some(crate::chatbox::Track {
-            title: m.title.clone(),
-            artist: m.artist.clone(),
-            position_s: m.position_secs,
-            duration_s: m.duration_secs,
-            playing: m.is_playing,
-        })
-    }
-
-    /// Spotify (has exact progress) first, then any Windows media session.
     fn current_track(&self) -> Option<crate::chatbox::Track> {
-        self.spotify_track().or_else(|| self.media_track())
+        self.now_playing().map(|n| n.track)
     }
 
     fn send_chatbox(&mut self, msg: String, notify: bool) {
@@ -3816,10 +3234,16 @@ impl AppMonitor {
         ui.add_space(8.0);
         match track {
             Some(tr) => {
-                ui.label(egui::RichText::new(&tr.title).size(17.0).strong().color(t().text));
-                if !tr.artist.is_empty() {
-                    ui.label(egui::RichText::new(&tr.artist).size(13.0).color(t().text_dim));
-                }
+                ui.horizontal(|ui| {
+                    cover_image(ui, self.now_art.as_ref().map(|a| &a.tex), 56.0, 8.0);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(17.0).strong().color(t().text)).truncate(true));
+                        if !tr.artist.is_empty() {
+                            ui.add(egui::Label::new(egui::RichText::new(&tr.artist).size(13.0).color(t().text_dim)).truncate(true));
+                        }
+                    });
+                });
                 ui.add_space(10.0);
                 let frac = if tr.duration_s > 0.0 { (tr.position_s / tr.duration_s) as f32 } else { 0.0 };
                 progress_line(ui, frac);
@@ -3842,7 +3266,7 @@ impl AppMonitor {
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            jump(ui, MenuSection::Spotify, &mut self.selected_section);
+            jump(ui, MenuSection::Music, &mut self.selected_section);
             jump(ui, MenuSection::Chatbox, &mut self.selected_section);
             if self.chatbox.live {
                 ui.label(egui::RichText::new("●  Live").size(12.0).color(t().accent));
@@ -4089,5 +3513,864 @@ impl AppMonitor {
             });
             ui.add_space(GAP);
         }
+    }
+}
+
+// ── Music: now playing (any source) + Spotify library ─────────────────────────
+
+const ICON_PLAY: &str = "\u{F040A}";
+const ICON_PAUSE: &str = "\u{F03E4}";
+const ICON_PREV: &str = "\u{F04AE}";
+const ICON_NEXT: &str = "\u{F04AD}";
+const ICON_NOTE: &str = "\u{F075A}";
+const ICON_BACK: &str = "\u{F004D}";
+const ICON_SEARCH: &str = "\u{F0349}";
+
+fn on_accent() -> egui::Color32 {
+    let a = t().accent;
+    if a.r() as u32 * 299 + a.g() as u32 * 587 + a.b() as u32 * 114 > 150_000 {
+        egui::Color32::from_rgb(24, 20, 24)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+/// `text` shortened with "…" to fit `max_w` at `font`.
+fn elide(ui: &egui::Ui, text: &str, font: &egui::FontId, max_w: f32) -> String {
+    let width = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x);
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let s: String = chars[..mid].iter().collect::<String>() + "…";
+        if width(&s) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+}
+
+/// One line of text painted at `pos` (left, vertically centred), elided to `max_w`.
+fn paint_line(ui: &egui::Ui, pos: egui::Pos2, text: &str, size: f32, color: egui::Color32, max_w: f32) {
+    let font = egui::FontId::proportional(size);
+    let s = elide(ui, text, &font, max_w);
+    ui.painter().text(pos, egui::Align2::LEFT_CENTER, s, font, color);
+}
+
+fn paint_cover(p: &egui::Painter, rect: egui::Rect, tex: Option<&egui::TextureHandle>, rounding: f32) {
+    match tex {
+        Some(tex) => {
+            // Cover-fit: crop the centre so video thumbnails aren't squashed.
+            let [w, h] = tex.size().map(|v| v.max(1) as f32);
+            let (target, img) = (rect.width() / rect.height().max(1.0), w / h);
+            let uv = if img > target {
+                let u = target / img;
+                egui::Rect::from_min_max(egui::pos2((1.0 - u) / 2.0, 0.0), egui::pos2((1.0 + u) / 2.0, 1.0))
+            } else {
+                let v = img / target;
+                egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - v) / 2.0), egui::pos2(1.0, (1.0 + v) / 2.0))
+            };
+            let mut shape = egui::epaint::RectShape::filled(rect, egui::Rounding::same(rounding), egui::Color32::WHITE);
+            shape.fill_texture_id = tex.id();
+            shape.uv = uv;
+            p.add(shape);
+        }
+        None => {
+            p.rect_filled(rect, rounding, mix(t().card, t().text, 0.08));
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                ICON_NOTE,
+                egui::FontId::proportional((rect.height() * 0.38).max(10.0)),
+                t().text_muted,
+            );
+        }
+    }
+}
+
+/// Cover (or a placeholder note) at `size`, rounded.
+fn cover_image(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, size: f32, rounding: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    paint_cover(ui.painter(), rect, tex, rounding);
+    resp
+}
+
+/// Circular icon button; `primary` = filled accent (play/pause).
+fn round_button(ui: &mut egui::Ui, icon: &str, radius: f32, primary: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(radius * 2.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hov = resp.hovered();
+    let (bg, fg) = if primary {
+        (if hov { mix(t().accent, egui::Color32::WHITE, 0.15) } else { t().accent }, on_accent())
+    } else {
+        (if hov { mix(t().card, t().text, 0.12) } else { egui::Color32::TRANSPARENT }, t().text)
+    };
+    let r = radius * if resp.is_pointer_button_down_on() { 0.93 } else { 1.0 };
+    ui.painter().circle_filled(rect.center(), r, bg);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(radius * 0.95), fg);
+    resp
+}
+
+/// Seekable progress bar. Returns the fraction to seek to when a click or
+/// drag ends; while dragging, `drag` holds the preview position.
+fn seek_bar(ui: &mut egui::Ui, frac: f32, drag: &mut Option<f32>, enabled: bool) -> Option<f32> {
+    let sense = if enabled { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), sense);
+    let to_frac = |x: f32| ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+    let mut seek = None;
+    if enabled {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.dragged() || resp.is_pointer_button_down_on() {
+                *drag = Some(to_frac(pos.x));
+            }
+            if resp.drag_stopped() || resp.clicked() {
+                seek = Some(to_frac(pos.x));
+            }
+        }
+        if !resp.dragged() && !resp.is_pointer_button_down_on() && seek.is_none() {
+            *drag = None;
+        }
+    }
+    let shown = drag.unwrap_or(frac).clamp(0.0, 1.0);
+    let active = enabled && (resp.hovered() || drag.is_some());
+    let h = if active { 6.0 } else { 4.0 };
+    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), h));
+    let p = ui.painter();
+    p.rect_filled(track, h / 2.0, mix(t().card, t().text, 0.18));
+    let mut fill = track;
+    fill.set_width((track.width() * shown).max(h));
+    p.rect_filled(fill, h / 2.0, t().accent);
+    if active {
+        p.circle_filled(egui::pos2(fill.right(), rect.center().y), 7.0, t().text);
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if seek.is_some() {
+        *drag = None;
+    }
+    seek
+}
+
+/// Spectrum bars with falling peak caps.
+fn visualizer(ui: &mut egui::Ui, bins: &[f32; 32], peaks: &mut [f32; 32], height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    let p = ui.painter();
+    let n = bins.len();
+    let gap = 4.0;
+    let bw = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
+    let silent = bins.iter().all(|v| *v < 0.01);
+    let (a, b) = if silent {
+        (mix(t().card, t().text, 0.15), mix(t().card, t().text, 0.15))
+    } else {
+        (t().accent, mix(t().accent, t().text, 0.55))
+    };
+    for (i, (&v, peak)) in bins.iter().zip(peaks.iter_mut()).enumerate() {
+        // sqrt lifts quiet bands so the whole range moves.
+        let v = v.clamp(0.0, 1.0).sqrt();
+        *peak = v.max(*peak - 0.012);
+        let x = rect.left() + i as f32 * (bw + gap);
+        let h = (v * (height - 6.0)).max(3.0);
+        let color = mix(a, b, i as f32 / (n - 1) as f32);
+        p.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + bw, rect.bottom())),
+            (bw / 2.0).min(3.0),
+            color,
+        );
+        if *peak > 0.03 {
+            let y = rect.bottom() - (*peak * (height - 6.0)).max(3.0) - 3.0;
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, y - 2.0), egui::pos2(x + bw, y)), 1.0, color.gamma_multiply(0.7));
+        }
+    }
+}
+
+/// One song row: cover, title, artist · album, duration. Click to play.
+fn track_row(ui: &mut egui::Ui, cover: Option<&egui::TextureHandle>, tr: &crate::rspotify::TrackResult, current: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hov = resp.hovered();
+    if hov || current {
+        let c = if current { mix(t().card, t().accent, 0.14) } else { mix(t().card, t().text, 0.06) };
+        ui.painter().rect_filled(rect, 10.0, c);
+    }
+    let art = egui::Rect::from_min_size(rect.left_top() + egui::vec2(8.0, 7.0), egui::vec2(40.0, 40.0));
+    paint_cover(ui.painter(), art, cover, 6.0);
+    if hov {
+        ui.painter().rect_filled(art, 6.0, egui::Color32::from_black_alpha(110));
+        ui.painter().text(art.center(), egui::Align2::CENTER_CENTER, ICON_PLAY, egui::FontId::proportional(20.0), egui::Color32::WHITE);
+    }
+    let dur = fmt_ms(tr.duration_ms);
+    let dur_w = 48.0;
+    ui.painter().text(
+        egui::pos2(rect.right() - 12.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        dur,
+        egui::FontId::proportional(12.5),
+        t().text_muted,
+    );
+    let x = art.right() + 12.0;
+    let max_w = rect.right() - 12.0 - dur_w - x;
+    let title_c = if current { t().accent } else { t().text };
+    paint_line(ui, egui::pos2(x, rect.center().y - 9.0), &tr.name, 14.5, title_c, max_w);
+    let sub = if tr.album.is_empty() { tr.artist.clone() } else { format!("{}  ·  {}", tr.artist, tr.album) };
+    paint_line(ui, egui::pos2(x, rect.center().y + 10.0), &sub, 12.5, t().text_dim, max_w);
+    resp
+}
+
+impl AppMonitor {
+    /// Loads the playing track's cover when it changes and turns finished
+    /// downloads into textures.
+    fn sync_covers(&mut self, ctx: &egui::Context) {
+        match self.now_playing().and_then(|n| n.art) {
+            Some((key, src)) if key != self.now_art_requested => {
+                self.now_art_requested = key.clone();
+                self.covers.request(key, src, 320);
+            }
+            None if !self.now_art_requested.is_empty() => {
+                self.now_art_requested.clear();
+                self.now_art = None;
+            }
+            _ => {}
+        }
+        while let Ok((key, img)) = self.covers.done.try_recv() {
+            // Failed loads stay "pending" so they aren't retried every frame.
+            let Some(img) = img else { continue };
+            self.cover_pending.remove(&key);
+            let to_color = |i: &image::RgbaImage| {
+                egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
+            };
+            if key.starts_with("np:") {
+                if key != self.now_art_requested {
+                    continue; // track changed while loading
+                }
+                let tex = ctx.load_texture("now_art", to_color(&img), egui::TextureOptions::LINEAR);
+                let small = image::imageops::resize(&img, 5, 5, image::imageops::FilterType::Triangle);
+                let backdrop = ctx.load_texture("now_art_bg", to_color(&small), egui::TextureOptions::LINEAR);
+                self.now_art = Some(NowArt { key, tex, backdrop, rgba: std::sync::Arc::new(img) });
+            } else {
+                let tex = ctx.load_texture(key.clone(), to_color(&img), egui::TextureOptions::LINEAR);
+                self.cover_tex.insert(key, tex);
+            }
+        }
+    }
+
+    /// Cached cover texture for a list item; starts the download if needed.
+    fn cover(&mut self, url: &Option<String>, size: u32) -> Option<egui::TextureHandle> {
+        let url = url.as_ref()?;
+        if let Some(tex) = self.cover_tex.get(url) {
+            return Some(tex.clone());
+        }
+        if self.cover_pending.insert(url.clone()) {
+            self.covers.request(url.clone(), crate::player::CoverSrc::Url(url.clone()), size);
+        }
+        None
+    }
+
+    /// Search-as-you-type: fires once typing pauses.
+    fn tick_search(&mut self) {
+        let Some(due) = self.search_due else { return };
+        if Instant::now() < due {
+            return;
+        }
+        self.search_due = None;
+        let q = self.spotify_search_query.trim().to_string();
+        if q == self.search_sent {
+            return;
+        }
+        self.search_sent = q.clone();
+        if q.is_empty() {
+            self.spotify_search_results.clear();
+            self.spotify_search_receiver = None;
+            self.spotify_search_status.clear();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spotify_search_receiver = Some(rx);
+        self.spotify_search_status = "Searching…".into();
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Runtime::new() {
+                let _ = tx.send(rt.block_on(crate::rspotify::search_tracks(&q, 40)));
+            }
+        });
+    }
+
+    fn music_page(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, MenuSection::Music, "What's playing in Spotify or any app, and your Spotify library.");
+        let np = self.now_playing();
+        if np.as_ref().map_or(false, |n| n.track.playing) || self.seek_drag.is_some() {
+            ui.ctx().request_repaint(); // visualizer + progress
+        }
+        if ui.available_width() >= 620.0 {
+            let h = ui.available_height();
+            ui.horizontal_top(|ui| {
+                let left_w = (ui.available_width() * 0.44).clamp(290.0, 400.0);
+                ui.allocate_ui_with_layout(egui::vec2(left_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().id_source("player_col").auto_shrink([false, false]).show(ui, |ui| {
+                        // Shrink the cover on short windows so the controls
+                        // and visualizer stay in view.
+                        self.player_card(ui, &np, (h - 330.0).clamp(140.0, 280.0));
+                        ui.add_space(12.0);
+                        self.chatbox_card(ui, &np);
+                    });
+                });
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.library(ui, &np, None),
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical().id_source("music_narrow").auto_shrink([false, false]).show(ui, |ui| {
+                self.player_card(ui, &np, 240.0);
+                ui.add_space(12.0);
+                self.chatbox_card(ui, &np);
+                ui.add_space(20.0);
+                self.library(ui, &np, Some(440.0));
+            });
+        }
+    }
+
+    /// Big now-playing card: cover, track, seek, transport, visualizer, over
+    /// a soft backdrop made from the cover's colours.
+    fn player_card(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, art_max: f32) {
+        let bg = ui.painter().add(egui::Shape::Noop);
+        let inner = egui::Frame::none().inner_margin(egui::Margin::same(22.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let tex = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| a.tex.clone());
+            // Album covers are square; video thumbnails keep their shape.
+            let aspect = tex.as_ref().map_or(1.0, |t| t.aspect_ratio());
+            let w = ui.available_width();
+            let size = if aspect > 1.15 {
+                egui::vec2(w, w / aspect).min(egui::vec2(art_max * aspect, art_max))
+            } else {
+                egui::Vec2::splat(w.min(art_max))
+            };
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().add(egui::Shape::mesh(
+                    egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 10.0),
+                        blur: 28.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(if t().is_light() { 50 } else { 120 }),
+                    }
+                    .tessellate(rect, 16.0),
+                ));
+                paint_cover(ui.painter(), rect, tex.as_ref(), 16.0);
+            });
+            ui.add_space(18.0);
+            let Some(n) = np else {
+                ui.label(egui::RichText::new("Nothing playing").size(22.0).strong().color(t().text));
+                ui.add_space(4.0);
+                ui.label(label_dim("Play something in Spotify, a browser, or any music app."));
+                ui.add_space(6.0);
+                return;
+            };
+            let tr = &n.track;
+            let status = if tr.playing { "NOW PLAYING" } else { "PAUSED" };
+            ui.label(
+                egui::RichText::new(format!("{status}  ·  {}", n.app.to_uppercase()))
+                    .size(11.5)
+                    .strong()
+                    .color(if tr.playing { t().accent } else { t().text_muted }),
+            );
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(22.0).strong().color(t().text)).truncate(true));
+            let sub = if n.album.is_empty() || n.album == tr.title {
+                tr.artist.clone()
+            } else {
+                format!("{}  ·  {}", tr.artist, n.album)
+            };
+            ui.add(egui::Label::new(egui::RichText::new(sub).size(14.0).color(t().text_dim)).truncate(true));
+            ui.add_space(14.0);
+
+            let dur = tr.duration_s;
+            let frac = if dur > 0.0 { (tr.position_s / dur) as f32 } else { 0.0 };
+            // Streams/videos without a length get no bar, just elapsed time.
+            let seek = if dur > 0.0 { seek_bar(ui, frac, &mut self.seek_drag, true) } else { None };
+            if let Some(f) = seek {
+                let secs = f as f64 * dur;
+                crate::player::send(n.source, crate::player::Cmd::Seek(secs), tr.playing);
+                // Show the new position right away instead of waiting for a poll.
+                match n.source {
+                    crate::player::Source::Spotify => {
+                        if let Some(sp) = self.spotify_now_playing.as_mut() {
+                            sp.progress_ms = (secs * 1000.0) as u64;
+                        }
+                        self.spotify_polled_at = Instant::now();
+                    }
+                    crate::player::Source::Session => {
+                        if let Some(m) = self.media_info.as_mut() {
+                            m.position_secs = secs;
+                        }
+                        self.media_polled_at = Instant::now();
+                    }
+                }
+            }
+            let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
+            ui.horizontal(|ui| {
+                let small = |s: String| egui::RichText::new(s).size(12.0).monospace().color(t().text_muted);
+                ui.label(small(fmt_secs_short(shown)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if dur > 0.0 {
+                        ui.label(small(fmt_secs_short(dur)));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // Transport, centred.
+            let row_w = 44.0 * 2.0 + 60.0 + 2.0 * 20.0;
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
+                ui.spacing_mut().item_spacing.x = 20.0;
+                let mut cmd = None;
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    if round_button(ui, ICON_PREV, 22.0, false).on_hover_text("Previous").clicked() {
+                        cmd = Some(crate::player::Cmd::Prev);
+                    }
+                });
+                if round_button(ui, if tr.playing { ICON_PAUSE } else { ICON_PLAY }, 30.0, true).clicked() {
+                    cmd = Some(crate::player::Cmd::TogglePlay);
+                }
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    if round_button(ui, ICON_NEXT, 22.0, false).on_hover_text("Next").clicked() {
+                        cmd = Some(crate::player::Cmd::Next);
+                    }
+                });
+                if let Some(cmd) = cmd {
+                    crate::player::send(n.source, cmd, tr.playing);
+                }
+            });
+            ui.add_space(14.0);
+            let bins = if tr.playing { crate::loopback::visualizer_spectrum() } else { [0.0; 32] };
+            visualizer(ui, &bins, &mut self.vis_peaks, 56.0);
+        });
+
+        // Backdrop: card colour, the cover stretched from a 5×5 copy (reads as
+        // a soft blur of its colours), then the card colour again on top so
+        // text keeps contrast on any cover.
+        let rect = inner.response.rect;
+        let rounding = egui::Rounding::same(18.0);
+        let mut shapes = vec![
+            egui::Shape::mesh(card_frame().shadow.tessellate(rect, rounding)),
+            egui::Shape::rect_filled(rect, rounding, t().card),
+        ];
+        if let Some(art) = self.now_art.as_ref().filter(|_| np.is_some()) {
+            let light = t().is_light();
+            let mut s = egui::epaint::RectShape::filled(
+                rect,
+                rounding,
+                if light { egui::Color32::WHITE } else { egui::Color32::from_gray(120) },
+            );
+            s.fill_texture_id = art.backdrop.id();
+            s.uv = egui::Rect::from_min_max(egui::pos2(0.1, 0.1), egui::pos2(0.9, 0.9));
+            shapes.push(s.into());
+            let veil = t().card.gamma_multiply(if light { 0.72 } else { 0.45 });
+            shapes.push(egui::Shape::rect_filled(rect, rounding, veil));
+        }
+        shapes.push(egui::Shape::rect_stroke(rect, rounding, egui::Stroke::new(1.0, t().border)));
+        ui.painter().set(bg, egui::Shape::Vec(shapes));
+    }
+
+    /// The one chatbox sender for music (Spotify or any app), using the
+    /// template from the Chatbox page.
+    fn chatbox_card(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>) {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(overline("VRCHAT CHATBOX"));
+            ui.add_space(8.0);
+            if switch(ui, &mut self.chatbox.live, "Show what's playing in your chatbox").changed() {
+                self.chatbox.save();
+            }
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(if self.chatbox.live { "SENDING" } else { "PREVIEW" }).size(10.5).color(
+                if self.chatbox.live { t().accent } else { t().text_muted },
+            ));
+            ui.add_space(4.0);
+            let preview = np.as_ref().map(|n| crate::chatbox::render(&self.chatbox.template, &n.track));
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgba_unmultiplied(16, 16, 20, 235))
+                .rounding(egui::Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let text = preview.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| "Nothing playing".into());
+                    ui.add(egui::Label::new(egui::RichText::new(text).size(13.5).color(egui::Color32::from_gray(240))).wrap(true));
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(preview.is_some(), egui::Button::new("\u{F06A0}  Send once")).clicked() {
+                    if let Some(msg) = preview {
+                        self.send_chatbox(msg, true);
+                    }
+                }
+                if ui.button("\u{F03EB}  Edit template").clicked() {
+                    self.selected_section = MenuSection::Chatbox;
+                }
+            });
+        });
+    }
+
+    /// Spotify search + playlists. `list_h`: fixed list height in the narrow
+    /// layout; `None` fills the column.
+    fn library(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, list_h: Option<f32>) {
+        if !self.spotify_authenticated {
+            ui.label(overline("SPOTIFY LIBRARY"));
+            ui.add_space(4.0);
+            ui.label(label_dim("Connect Spotify to search songs and browse your playlists here."));
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().id_source("spotify_connect").show(ui, |ui| {
+                self.spotify_connect(ui);
+            });
+            return;
+        }
+        let playing_uri = np.as_ref().and_then(|n| n.uri.clone());
+        ui.horizontal(|ui| {
+            for (tab, label) in [(LibraryTab::Search, "\u{F0349}  Search"), (LibraryTab::Playlists, "\u{F0CB8}  Playlists")] {
+                if chip(ui, label, self.library_tab == tab).clicked() {
+                    self.library_tab = tab;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Disconnect").on_hover_text("Sign out of Spotify").clicked() {
+                    delete_spotify_token_cache();
+                    self.spotify_authenticated = false;
+                    self.spotify_now_playing = None;
+                }
+            });
+        });
+        ui.add_space(10.0);
+        match self.library_tab {
+            LibraryTab::Search => self.search_view(ui, playing_uri.as_deref(), list_h),
+            LibraryTab::Playlists => self.playlists_view(ui, playing_uri.as_deref(), list_h),
+        }
+    }
+
+    fn search_view(&mut self, ui: &mut egui::Ui, playing: Option<&str>, list_h: Option<f32>) {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.spotify_search_query)
+                .hint_text(format!("{ICON_SEARCH}  Songs, artists, albums"))
+                .desired_width(f32::INFINITY)
+                .margin(egui::vec2(12.0, 9.0)),
+        );
+        if resp.changed() {
+            self.search_due = Some(Instant::now() + Duration::from_millis(350));
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.search_sent.clear(); // Enter re-runs the same query
+            self.search_due = Some(Instant::now());
+        }
+        ui.add_space(8.0);
+        if !self.spotify_search_status.is_empty() {
+            ui.label(label_dim(&self.spotify_search_status));
+        } else if self.spotify_search_results.is_empty() {
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(ICON_SEARCH).size(44.0).color(t().text_muted));
+                ui.add_space(8.0);
+                let (head, sub) = if self.search_sent.is_empty() {
+                    ("Search Spotify", "Find any song, then click it to play. It keeps going through the album.")
+                } else {
+                    ("No songs found", "Try a different spelling or the artist's name.")
+                };
+                ui.label(egui::RichText::new(head).size(18.0).strong().color(t().text));
+                ui.add_space(2.0);
+                ui.label(label_dim(sub));
+            });
+            return;
+        }
+        let tracks = std::mem::take(&mut self.spotify_search_results);
+        let rows: Vec<usize> = (0..tracks.len()).collect();
+        // Search results continue through the song's album.
+        self.track_list(ui, &tracks, &rows, None, playing, list_h, "search_list");
+        self.spotify_search_results = tracks;
+    }
+
+    fn playlists_view(&mut self, ui: &mut egui::Ui, playing: Option<&str>, list_h: Option<f32>) {
+        let loading = self.spotify_playlists_receiver.is_some();
+        if self.spotify_playlists.is_empty() && !loading && !self.playlists_loaded {
+            self.load_playlists();
+        }
+        if let Some(pl) = self.open_playlist.clone() {
+            self.playlist_detail(ui, &pl, playing, list_h);
+            return;
+        }
+        if loading && self.spotify_playlists.is_empty() {
+            ui.label(label_dim("Loading your playlists…"));
+            return;
+        }
+        if self.spotify_playlists.is_empty() {
+            ui.label(label_dim("No playlists on this account."));
+            return;
+        }
+        // Cover grid.
+        const GAP: f32 = 14.0;
+        let width = ui.available_width() - 12.0; // room for the scrollbar
+        let cols = ((width + GAP) / (150.0 + GAP)).floor().max(2.0) as usize;
+        let tile = (width - GAP * (cols as f32 - 1.0)) / cols as f32;
+        let row_h = tile + 52.0;
+        let lists = std::mem::take(&mut self.spotify_playlists);
+        let mut open = None;
+        let mut area = egui::ScrollArea::vertical().id_source("playlist_grid").auto_shrink([false, false]);
+        if let Some(h) = list_h {
+            area = area.max_height(h);
+        }
+        area.show_rows(ui, row_h, (lists.len() + cols - 1) / cols, |ui, range| {
+            for r in range {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for pl in lists.iter().skip(r * cols).take(cols) {
+                        let cover = self.cover(&pl.image_url, 320);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile, row_h - 6.0), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect.expand(6.0), 14.0, mix(t().card, t().text, 0.06));
+                        }
+                        let art = egui::Rect::from_min_size(rect.min, egui::Vec2::splat(tile));
+                        paint_cover(ui.painter(), art, cover.as_ref(), 10.0);
+                        if resp.hovered() {
+                            let c = art.right_bottom() - egui::vec2(26.0, 26.0);
+                            ui.painter().circle_filled(c, 18.0, t().accent);
+                            ui.painter().text(c, egui::Align2::CENTER_CENTER, ICON_PLAY, egui::FontId::proportional(18.0), on_accent());
+                        }
+                        paint_line(ui, egui::pos2(rect.left(), art.bottom() + 15.0), &pl.name, 14.0, t().text, tile);
+                        let sub = if pl.owner.is_empty() {
+                            format!("{} songs", pl.track_count)
+                        } else {
+                            format!("{} songs  ·  {}", pl.track_count, pl.owner)
+                        };
+                        paint_line(ui, egui::pos2(rect.left(), art.bottom() + 34.0), &sub, 12.0, t().text_muted, tile);
+                        if resp.clicked() {
+                            open = Some(pl.clone());
+                        }
+                    }
+                });
+            }
+        });
+        self.spotify_playlists = lists;
+        if let Some(pl) = open {
+            self.open_playlist_tracks(pl);
+        }
+    }
+
+    fn load_playlists(&mut self) {
+        self.playlists_loaded = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spotify_playlists_receiver = Some(rx);
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Runtime::new() {
+                let _ = tx.send(rt.block_on(crate::rspotify::get_user_playlists()));
+            }
+        });
+    }
+
+    fn open_playlist_tracks(&mut self, pl: crate::rspotify::PlaylistInfo) {
+        self.track_filter.clear();
+        self.spotify_playlist_tracks.clear();
+        let id = pl.id.clone();
+        self.open_playlist = Some(pl);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spotify_playlist_tracks_receiver = Some(rx);
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Runtime::new() {
+                let _ = tx.send(rt.block_on(crate::rspotify::get_playlist_tracks(&id)));
+            }
+        });
+    }
+
+    fn playlist_detail(&mut self, ui: &mut egui::Ui, pl: &crate::rspotify::PlaylistInfo, playing: Option<&str>, list_h: Option<f32>) {
+        let context = format!("spotify:playlist:{}", pl.id);
+        let loading = self.spotify_playlist_tracks_receiver.is_some();
+        ui.horizontal(|ui| {
+            if round_button(ui, ICON_BACK, 18.0, false).on_hover_text("All playlists").clicked() {
+                self.open_playlist = None;
+            }
+            ui.add_space(4.0);
+            let cover = self.cover(&pl.image_url, 320);
+            cover_image(ui, cover.as_ref(), 72.0, 10.0);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new(&pl.name).size(20.0).strong().color(t().text)).truncate(true));
+                ui.label(label_dim(format!("{} songs{}", pl.track_count, if pl.owner.is_empty() { String::new() } else { format!("  ·  {}", pl.owner) })));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let first = self.spotify_playlist_tracks.first().map(|t| t.uri.clone());
+                if let Some(uri) = first {
+                    if round_button(ui, ICON_PLAY, 24.0, true).on_hover_text("Play").clicked() {
+                        crate::player::play_spotify(uri, Some(context.clone()));
+                    }
+                }
+            });
+        });
+        if self.open_playlist.is_none() {
+            return;
+        }
+        ui.add_space(10.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.track_filter)
+                .hint_text(format!("{ICON_SEARCH}  Filter songs"))
+                .desired_width(f32::INFINITY)
+                .margin(egui::vec2(12.0, 8.0)),
+        );
+        ui.add_space(8.0);
+        if loading && self.spotify_playlist_tracks.is_empty() {
+            ui.label(label_dim("Loading songs…"));
+            return;
+        }
+        let tracks = std::mem::take(&mut self.spotify_playlist_tracks);
+        let needle = self.track_filter.trim().to_lowercase();
+        let rows: Vec<usize> = (0..tracks.len())
+            .filter(|&i| {
+                needle.is_empty() || {
+                    let tr = &tracks[i];
+                    tr.name.to_lowercase().contains(&needle)
+                        || tr.artist.to_lowercase().contains(&needle)
+                        || tr.album.to_lowercase().contains(&needle)
+                }
+            })
+            .collect();
+        if rows.is_empty() {
+            ui.label(label_dim("No songs match."));
+        } else {
+            self.track_list(ui, &tracks, &rows, Some(&context), playing, list_h, "playlist_list");
+        }
+        self.spotify_playlist_tracks = tracks;
+    }
+
+    /// Virtualised song list (only visible rows are laid out / load covers).
+    /// `context`: playlist to keep playing through; `None` uses each song's album.
+    #[allow(clippy::too_many_arguments)]
+    fn track_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        tracks: &[crate::rspotify::TrackResult],
+        rows: &[usize],
+        context: Option<&str>,
+        playing: Option<&str>,
+        list_h: Option<f32>,
+        id: &str,
+    ) {
+        let mut play = None;
+        let mut area = egui::ScrollArea::vertical().id_source(id).auto_shrink([false, false]);
+        if let Some(h) = list_h {
+            area = area.max_height(h);
+        }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        area.show_rows(ui, 54.0, rows.len(), |ui, range| {
+            for &i in &rows[range] {
+                let tr = &tracks[i];
+                let cover = self.cover(&tr.image_url, 96);
+                let current = playing.map_or(false, |p| p == tr.uri);
+                if track_row(ui, cover.as_ref(), tr, current).clicked() {
+                    let ctx = context.map(str::to_string).or_else(|| tr.album_uri.clone());
+                    play = Some((tr.uri.clone(), ctx));
+                }
+            }
+        });
+        if let Some((uri, ctx)) = play {
+            crate::player::play_spotify(uri, ctx);
+        }
+    }
+
+    /// App keys + sign-in, shown until Spotify is connected.
+    fn spotify_connect(&mut self, ui: &mut egui::Ui) {
+            // ── Developer app keys (end users paste these) ─────
+            card_frame().show(ui, |ui| {
+                ui.label(
+                    overline("SPOTIFY APP KEYS"),
+                );
+                ui.add_space(4.0);
+                ui.label(label_dim(
+                    "Create a Spotify Developer app, then paste Client ID and Secret. Saved encrypted for this Windows user.",
+                ));
+                ui.add_space(8.0);
+
+                ui.add_space(8.0);
+                ui.label(label_dim("Client ID"));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.spotify_client_id)
+                            .hint_text("Client ID")
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed()
+                {
+                    crate::secrets::set(
+                        crate::secrets::SPOTIFY_CLIENT_ID,
+                        &self.spotify_client_id,
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(label_dim("Client Secret"));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.spotify_client_secret)
+                            .password(true)
+                            .hint_text("Client Secret")
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed()
+                {
+                    crate::secrets::set(
+                        crate::secrets::SPOTIFY_CLIENT_SECRET,
+                        &self.spotify_client_secret,
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(label_dim("Redirect URI (must match the Spotify dashboard)"));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.spotify_redirect_uri)
+                            .hint_text("http://127.0.0.1:8000/callback")
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed()
+                {
+                    crate::secrets::set(
+                        crate::secrets::SPOTIFY_REDIRECT_URI,
+                        &self.spotify_redirect_uri,
+                    );
+                }
+                ui.add_space(8.0);
+                if ui.button("Open Spotify Developer Dashboard").clicked() {
+                    let _ = open::that("https://developer.spotify.com/dashboard");
+                }
+            });
+            ui.add_space(10.0);
+
+            // ── Not connected ──────────────────────────────────
+            card_frame().show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Not connected")
+                        .size(15.0)
+                        .color(t().accent),
+                );
+                ui.add_space(6.0);
+                ui.label(label_dim(
+                    "Connect your Spotify account to display now-playing info \
+                     and send it to VRChat via OSC.",
+                ));
+                ui.add_space(12.0);
+                if ui.button("󰌆  Authenticate with Spotify").clicked() {
+                    std::thread::spawn(|| {
+                        let rt = tokio::runtime::Runtime::new().unwrap();
+                        let _ = rt.block_on(crate::rspotify::init_spotify());
+                    });
+                    // The modal only appears if auto-capture is
+                    // unavailable (checked via the auth-needed channel).
+                    self.spotify_authenticated = true;
+                }
+                ui.add_space(6.0);
+                ui.label(label_dim(
+                    "Tip: if controls stop working after adding new features, \
+                     disconnect and re-authenticate to refresh scopes.",
+                ));
+            });
     }
 }
