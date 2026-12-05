@@ -22,6 +22,10 @@ fn bad() -> egui::Color32 {
 }
 /// Width of the label column in slider rows.
 const LABEL_W: f32 = 74.0;
+/// Below this content width, side-by-side groups stack into one column.
+const TWO_COLUMN_MIN: f32 = 820.0;
+/// Gap between cards.
+const CARD_GAP: f32 = 16.0;
 
 pub(super) fn page(ui: &mut egui::Ui) {
     page_header(ui, MenuSection::ShaderAudio, "Makes your avatar's shader react to the music you're playing.");
@@ -30,13 +34,26 @@ pub(super) fn page(ui: &mut egui::Ui) {
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         hero(ui);
-        ui.add_space(12.0);
-        card_row(ui, "shader_row", 2, |i, ui| if i == 0 { source(ui) } else { vrchat(ui) });
-        ui.add_space(12.0);
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            response(ui);
-        });
+        ui.add_space(CARD_GAP);
+        if ui.available_width() >= TWO_COLUMN_MIN {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            card_row(ui, "shader_row", 2, |i, ui| if i == 0 { source(ui) } else { vrchat(ui) });
+        } else {
+            card(ui, source);
+            ui.add_space(CARD_GAP);
+            card(ui, vrchat);
+        }
+        ui.add_space(CARD_GAP);
+        card(ui, response);
+        ui.add_space(CARD_GAP);
+    });
+}
+
+/// Full-width card.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
     });
 }
 
@@ -206,7 +223,7 @@ fn source(ui: &mut egui::Ui) {
             loopback::set_device_id("");
         }
     }
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     if option_tile(ui, manual, "A specific device", "An output or a recording device").clicked() {
         manual = true;
     }
@@ -309,6 +326,7 @@ fn response(ui: &mut egui::Ui) {
     let mut p = loopback::current_preset();
     let names = loopback::preset_names();
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         for n in &names {
             if chip(ui, n, *n == p.name).clicked() && *n != p.name {
                 loopback::apply_preset_by_name(n);
@@ -323,26 +341,18 @@ fn response(ui: &mut egui::Ui) {
 
     let bands_now = loopback::band_out();
     let mut edited = false;
-    ui.columns(2, |cols| {
-        let ui = &mut cols[0];
-        // Gutter between the two groups.
-        ui.set_max_width(ui.available_width() - 28.0);
-        ui.label(overline("FEEL"));
-        ui.add_space(6.0);
-        edited |= slider_row(ui, "Strength", "How hard the audio drives the shader.", egui::Slider::new(&mut p.gain, 1.0..=10.0).prefix("×").fixed_decimals(2), None);
-        edited |= slider_row(ui, "Attack", "How fast it jumps on a beat.", egui::Slider::new(&mut p.attack_ms, 2.0..=200.0).logarithmic(true).suffix(" ms").fixed_decimals(0), None);
-        edited |= slider_row(ui, "Release", "How slowly it fades back out.", egui::Slider::new(&mut p.release_ms, 40.0..=1000.0).logarithmic(true).suffix(" ms").fixed_decimals(0), None);
-
-        let ui = &mut cols[1];
-        ui.label(overline("BANDS"));
-        ui.add_space(6.0);
-        let tips = ["Kick and bass, 20–150 Hz.", "Body, 150–400 Hz.", "Vocals and leads, 400–1200 Hz.", "Hats and air, above 1.2 kHz."];
-        let values = [&mut p.bass, &mut p.low_mid, &mut p.high_mid, &mut p.treble];
-        for (b, v) in values.into_iter().enumerate() {
-            let name = ["Bass", "Low mid", "High mid", "Treble"][b];
-            edited |= slider_row(ui, name, tips[b], egui::Slider::new(v, 0.0..=2.0).prefix("×").fixed_decimals(2), Some(bands_now[b]));
-        }
-    });
+    if ui.available_width() >= TWO_COLUMN_MIN - 40.0 {
+        ui.columns(2, |cols| {
+            // Gutter between the two groups.
+            cols[0].set_max_width(cols[0].available_width() - 28.0);
+            edited |= feel(&mut cols[0], &mut p);
+            edited |= bands(&mut cols[1], &mut p, bands_now);
+        });
+    } else {
+        edited |= feel(ui, &mut p);
+        ui.add_space(14.0);
+        edited |= bands(ui, &mut p, bands_now);
+    }
     if edited {
         loopback::edit_preset_values(&p);
     }
@@ -391,6 +401,34 @@ fn response(ui: &mut egui::Ui) {
             });
         });
     });
+}
+
+/// Strength, attack and release sliders. True when one changed.
+fn feel(ui: &mut egui::Ui, p: &mut loopback::AudioPreset) -> bool {
+    ui.label(overline("FEEL"));
+    ui.add_space(6.0);
+    let mut edited = false;
+    edited |= slider_row(ui, "Strength", "How hard the audio drives the shader.", egui::Slider::new(&mut p.gain, 1.0..=10.0).prefix("×").fixed_decimals(2), None);
+    edited |= slider_row(ui, "Attack", "How fast it jumps on a beat.", egui::Slider::new(&mut p.attack_ms, 2.0..=200.0).logarithmic(true).suffix(" ms").fixed_decimals(0), None);
+    edited |= slider_row(ui, "Release", "How slowly it fades back out.", egui::Slider::new(&mut p.release_ms, 40.0..=1000.0).logarithmic(true).suffix(" ms").fixed_decimals(0), None);
+    edited
+}
+
+/// Per-band gain sliders with live meters. True when one changed.
+fn bands(ui: &mut egui::Ui, p: &mut loopback::AudioPreset, now: [f32; 4]) -> bool {
+    ui.label(overline("BANDS"));
+    ui.add_space(6.0);
+    let rows = [
+        ("Bass", "Kick and bass, 20–150 Hz.", &mut p.bass),
+        ("Low mid", "Body, 150–400 Hz.", &mut p.low_mid),
+        ("High mid", "Vocals and leads, 400–1200 Hz.", &mut p.high_mid),
+        ("Treble", "Hats and air, above 1.2 kHz.", &mut p.treble),
+    ];
+    let mut edited = false;
+    for (b, (name, tip, v)) in rows.into_iter().enumerate() {
+        edited |= slider_row(ui, name, tip, egui::Slider::new(v, 0.0..=2.0).prefix("×").fixed_decimals(2), Some(now[b]));
+    }
+    edited
 }
 
 /// Label, full-width slider, and optionally a live meter of what's sent.
