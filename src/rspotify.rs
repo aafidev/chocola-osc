@@ -16,6 +16,7 @@ use lazy_static::lazy_static;
 
 // ── Public data types ────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 pub struct NowPlayingInfo {
     pub song_name: String,
     pub artist: String,

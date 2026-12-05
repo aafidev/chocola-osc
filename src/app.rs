@@ -104,6 +104,104 @@ struct RpcUpdate {
     activity: Option<serde_json::Value>,
 }
 
+/// Live chatbox + Discord state, shared with a background ticker that keeps
+/// both going while the window is minimised (eframe stops calling `update`).
+struct Bg {
+    /// Last time the UI ran a frame.
+    ui_seen: Instant,
+    chatbox: crate::chatbox::Settings,
+    chat_last_sent: String,
+    chat_last_send: Instant,
+    /// Presence without music (world etc.), as of the last UI frame.
+    presence_base: Option<crate::rich_presence::Presence>,
+    rpc_app_id: String,
+    rpc_sent: Option<(crate::rich_presence::Presence, Instant)>,
+    rpc_tx: Sender<RpcUpdate>,
+}
+
+impl Bg {
+    fn send_chat(&mut self, msg: String, notify: bool) {
+        crate::osc::send_chatbox(&msg, notify);
+        self.chat_last_sent = msg;
+        self.chat_last_send = Instant::now();
+    }
+
+    /// Live mode: resend when the text changes (at most every `interval_s`,
+    /// VRChat drops faster input) and every 20 s as a keepalive so the bubble
+    /// doesn't time out. Clears the chatbox once when music stops.
+    fn tick_chat(&mut self, track: Option<crate::chatbox::Track>) {
+        if !self.chatbox.live {
+            return;
+        }
+        let interval = self.chatbox.interval_s.max(crate::chatbox::MIN_INTERVAL_S);
+        let since = self.chat_last_send.elapsed();
+        if since < Duration::from_secs_f32(interval) {
+            return;
+        }
+        match track {
+            Some(tr) => {
+                let msg = crate::chatbox::render(&self.chatbox.template, &tr);
+                if msg != self.chat_last_sent || since >= Duration::from_secs(20) {
+                    self.send_chat(msg, false);
+                }
+            }
+            None if !self.chat_last_sent.is_empty() => self.send_chat(String::new(), false),
+            None => {}
+        }
+    }
+
+    /// Push presence to Discord when what it shows changes (at most every
+    /// 5 s — Discord rate-limits) and every 15 s to keep timestamps exact.
+    fn tick_rpc(&mut self, p: crate::rich_presence::Presence) {
+        let due = match &self.rpc_sent {
+            None => true,
+            Some((last, at)) => {
+                let since = at.elapsed();
+                since >= Duration::from_secs(15) || (!last.same_shape(&p) && since >= Duration::from_secs(5))
+            }
+        };
+        if !due {
+            return;
+        }
+        let _ = self.rpc_tx.send(RpcUpdate { app_id: self.rpc_app_id.clone(), activity: p.activity(unix_timestamp_now()) });
+        self.rpc_sent = Some((p, Instant::now()));
+    }
+}
+
+fn music_of(n: crate::player::NowPlaying) -> crate::rich_presence::Music {
+    crate::rich_presence::Music {
+        title: n.track.title,
+        artist: n.track.artist,
+        album: n.album,
+        art_url: n.art_url,
+        link: n.link,
+        playing: n.track.playing,
+        position_s: n.track.position_s,
+        duration_s: n.track.duration_s,
+    }
+}
+
+/// Takes over the chatbox and Discord ticks when the UI hasn't run a frame
+/// for a while (minimised).
+fn spawn_bg_ticker(bg: std::sync::Arc<std::sync::Mutex<Bg>>) {
+    std::thread::Builder::new()
+        .name("chocola-bg-ticker".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let mut b = bg.lock().unwrap_or_else(|e| e.into_inner());
+            if b.ui_seen.elapsed() < Duration::from_millis(1500) {
+                continue;
+            }
+            let np = crate::player::current();
+            b.tick_chat(np.as_ref().map(|n| n.track.clone()));
+            if let Some(mut p) = b.presence_base.clone() {
+                p.music = np.map(music_of);
+                b.tick_rpc(p);
+            }
+        })
+        .expect("bg ticker");
+}
+
 pub struct AppMonitor {
     pub custom_text: String,
     pub app_list: Vec<String>,
@@ -183,13 +281,11 @@ pub struct AppMonitor {
     vrchat_world_image: String,
     /// (players, capacity) in your instance.
     vrchat_instance_users: Option<(u32, u32)>,
-    /// Last presence sent to Discord, and when.
-    rpc_sent: Option<(crate::rich_presence::Presence, Instant)>,
+    /// Chatbox/Discord tick state shared with the background ticker.
+    bg: std::sync::Arc<std::sync::Mutex<Bg>>,
     rpc_show_private: bool,
-    /// Pop-out mini player window, and where it was left.
-    mini_open: bool,
-    mini_pos: Option<egui::Pos2>,
-    mini_pos_dirty: bool,
+    /// Pop-out mini player (its own viewport and state).
+    mini: std::sync::Arc<std::sync::Mutex<MiniShared>>,
 
     // VRCX-style presence (from the VRChat API — single source of truth)
     /// "active" (in game) | "online" (website) | "offline"
@@ -258,9 +354,6 @@ pub struct AppMonitor {
 
     // Chatbox now-playing status (template + live sender)
     chatbox: crate::chatbox::Settings,
-    /// Last text sent to the chatbox ("" = cleared / nothing sent).
-    chatbox_last_sent: String,
-    chatbox_last_send: Instant,
 }
 
 pub struct YouTubeVideo {
@@ -548,6 +641,7 @@ impl Default for AppMonitor {
             let rt = tokio::runtime::Runtime::new().unwrap();
             loop {
                 let now_playing = rt.block_on(crate::rspotify::get_current_spotify_song());
+                crate::player::hub_set_spotify(now_playing.clone());
                 let _ = sender_clone.send(now_playing);
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
@@ -560,6 +654,7 @@ impl Default for AppMonitor {
         std::thread::spawn(move || {
             loop {
                 let info = crate::media::get_current_media();
+                crate::player::hub_set_media(info.clone());
                 let _ = media_sender.send(info);
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
@@ -604,7 +699,7 @@ impl Default for AppMonitor {
             app_list_sender: tx_request,
             app_list_receiver: rx_apps,
 
-            rpc_update_sender: tx_rpc_update,
+            rpc_update_sender: tx_rpc_update.clone(),
 
             uptime_receiver: rx_uptime,
             uptime_seconds: 0,
@@ -672,11 +767,25 @@ impl Default for AppMonitor {
             vrchat_world_id: String::new(),
             vrchat_world_image: String::new(),
             vrchat_instance_users: None,
-            rpc_sent: None,
+            bg: {
+                let bg = std::sync::Arc::new(std::sync::Mutex::new(Bg {
+                    ui_seen: Instant::now(),
+                    chatbox: crate::chatbox::Settings::default(),
+                    chat_last_sent: String::new(),
+                    chat_last_send: Instant::now(),
+                    presence_base: None,
+                    rpc_app_id: String::new(),
+                    rpc_sent: None,
+                    rpc_tx: tx_rpc_update.clone(),
+                }));
+                spawn_bg_ticker(bg.clone());
+                bg
+            },
             rpc_show_private: crate::rich_presence::load_show_private(),
-            mini_open: load_mini_player().0,
-            mini_pos: load_mini_player().1,
-            mini_pos_dirty: false,
+            mini: {
+                let (open, pos) = load_mini_player();
+                std::sync::Arc::new(std::sync::Mutex::new(MiniShared { open, pos, ..Default::default() }))
+            },
 
             vrchat_user_state: String::new(),
             vrchat_status: String::new(),
@@ -726,10 +835,6 @@ impl Default for AppMonitor {
             media_info: None,
             media_update_receiver: Some(media_receiver),
             chatbox: crate::chatbox::Settings::load(),
-            chatbox_last_sent: String::new(),
-            chatbox_last_send: Instant::now()
-                .checked_sub(Duration::from_secs(60))
-                .unwrap_or_else(Instant::now),
 
         }
     }
@@ -1871,114 +1976,35 @@ impl eframe::App for AppMonitor {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Never leave the user's SteamVR floor shifted after closing.
         crate::playspace::reset_and_wait(Duration::from_millis(800));
-        if !self.chatbox_last_sent.is_empty() {
+        if !self.bg().chat_last_sent.is_empty() {
             crate::osc::send_chatbox("", false);
         }
     }
 }
 impl AppMonitor {
     fn now_playing(&self) -> Option<crate::player::NowPlaying> {
-        use crate::player::{CoverSrc, NowPlaying, Source};
-        // Polls arrive every 2 s; advance positions locally so bars move smoothly.
-        let advance = |pos: f64, dur: f64, playing: bool, since: Instant| {
-            let p = if playing { pos + since.elapsed().as_secs_f64() } else { pos };
-            if dur > 0.0 { p.min(dur) } else { p }
-        };
-        let spotify = self.spotify_now_playing.as_ref().filter(|np| !np.song_name.is_empty()).map(|np| {
-            let dur = np.duration_ms as f64 / 1000.0;
-            NowPlaying {
-                track: crate::chatbox::Track {
-                    title: np.song_name.clone(),
-                    artist: np.artist.clone(),
-                    position_s: advance(np.progress_ms as f64 / 1000.0, dur, np.is_playing, self.spotify_polled_at),
-                    duration_s: dur,
-                    playing: np.is_playing,
-                },
-                album: np.album.clone(),
-                source: Source::Spotify,
-                app: "Spotify".into(),
-                uri: np.track_uri.clone(),
-                art: np.album_art_url.clone().map(|u| (format!("np:{u}"), CoverSrc::Url(u))),
-                art_url: np.album_art_url.clone().filter(|u| u.starts_with("https://")),
-                link: np
-                    .track_uri
-                    .as_deref()
-                    .and_then(|u| u.strip_prefix("spotify:track:"))
-                    .map(|id| ("Spotify".to_string(), format!("https://open.spotify.com/track/{id}"))),
-            }
-        });
-        let session = self.media_info.as_ref().filter(|m| !m.title.is_empty()).map(|m| {
-            let app = m.app_name();
-            // The real length / public cover / link, looked up once per song.
-            let found = crate::track_info::get(&app, &m.title, &m.artist, if m.timeline_ok { m.duration_secs } else { 0.0 });
-            let looked_up = found.as_ref().map_or(0.0, |f| f.duration_s);
-            let dur = if !m.timeline_ok {
-                looked_up
-            } else if crate::track_info::is_browser(&app) && looked_up > 0.0 && (looked_up - m.duration_secs).abs() > 3.0 {
-                // Browsers sometimes keep the previous video's length.
-                looked_up
-            } else {
-                m.duration_secs
-            };
-            NowPlaying {
-                track: crate::chatbox::Track {
-                    title: m.title.clone(),
-                    artist: m.artist.clone(),
-                    position_s: advance(m.position_secs, dur, m.is_playing, self.media_polled_at),
-                    duration_s: dur,
-                    playing: m.is_playing,
-                },
-                album: m.album.clone(),
-                source: Source::Session,
-                app,
-                uri: None,
-                art: match (&m.thumbnail, found.as_ref().and_then(|f| f.art_url.clone())) {
-                    (Some(b), _) => Some((
-                        format!("np:{}\u{1}{}\u{1}{}\u{1}{}", m.source_app, m.title, m.artist, b.len()),
-                        CoverSrc::Bytes(b.clone()),
-                    )),
-                    (None, Some(u)) => Some((format!("np:{u}"), CoverSrc::Url(u))),
-                    (None, None) => None,
-                },
-                art_url: found.as_ref().and_then(|f| f.art_url.clone()),
-                link: found.as_ref().and_then(|f| f.page_url.clone().map(|u| (f.service.to_string(), u))),
-            }
-        });
-        crate::player::pick(spotify, session)
+        crate::player::compose(self.spotify_now_playing.as_ref(), self.spotify_polled_at, self.media_info.as_ref(), self.media_polled_at)
     }
 
     fn current_track(&self) -> Option<crate::chatbox::Track> {
         self.now_playing().map(|n| n.track)
     }
 
-    fn send_chatbox(&mut self, msg: String, notify: bool) {
-        crate::osc::send_chatbox(&msg, notify);
-        self.chatbox_last_sent = msg;
-        self.chatbox_last_send = Instant::now();
+    fn bg(&self) -> std::sync::MutexGuard<'_, Bg> {
+        self.bg.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Live mode: resend when the text changes (at most every `interval_s`,
-    /// VRChat drops faster input) and every 20 s as a keepalive so the bubble
-    /// doesn't time out. Clears the chatbox once when music stops.
+    fn send_chatbox(&mut self, msg: String, notify: bool) {
+        self.bg().send_chat(msg, notify);
+    }
+
     fn tick_live_chatbox(&mut self) {
-        if !self.chatbox.live {
-            return;
-        }
-        let interval = self.chatbox.interval_s.max(crate::chatbox::MIN_INTERVAL_S);
-        let since = self.chatbox_last_send.elapsed();
-        if since < Duration::from_secs_f32(interval) {
-            return;
-        }
-        match self.current_track() {
-            Some(tr) => {
-                let msg = crate::chatbox::render(&self.chatbox.template, &tr);
-                if msg != self.chatbox_last_sent || since >= Duration::from_secs(20) {
-                    self.send_chatbox(msg, false);
-                }
-            }
-            None if !self.chatbox_last_sent.is_empty() => self.send_chatbox(String::new(), false),
-            None => {}
-        }
+        let track = self.current_track();
+        let settings = self.chatbox.clone();
+        let mut b = self.bg();
+        b.ui_seen = Instant::now();
+        b.chatbox = settings;
+        b.tick_chat(track);
     }
 
     pub fn send_weather_osc(&self) {
@@ -1995,21 +2021,12 @@ impl AppMonitor {
 
     /// What Discord should show right now (see `rich_presence`).
     fn presence(&self) -> crate::rich_presence::Presence {
-        use crate::rich_presence::{Music, Presence, World};
+        use crate::rich_presence::{Presence, World};
         let in_world = !self.vrchat_world_id.is_empty();
         let in_game = in_world
             || self.vrchat_status == "active" && self.vrchat_user_state != "offline"
             || matches!(self.vrchat_current_location.as_str(), "private" | "traveling");
-        let music = self.now_playing().map(|n| Music {
-            title: n.track.title,
-            artist: n.track.artist,
-            album: n.album,
-            art_url: n.art_url,
-            link: n.link,
-            playing: n.track.playing,
-            position_s: n.track.position_s,
-            duration_s: n.track.duration_s,
-        });
+        let music = self.now_playing().map(music_of);
         Presence {
             in_game,
             world: (in_world || self.vrchat_current_location == "private").then(|| World {
@@ -2030,21 +2047,11 @@ impl AppMonitor {
     /// 5 s — Discord rate-limits) and every 15 s to keep timestamps exact.
     fn tick_rich_presence(&mut self) {
         let p = self.presence();
-        let due = match &self.rpc_sent {
-            None => true,
-            Some((last, at)) => {
-                let since = at.elapsed();
-                since >= Duration::from_secs(15) || (!last.same_shape(&p) && since >= Duration::from_secs(5))
-            }
-        };
-        if !due {
-            return;
-        }
-        let _ = self.rpc_update_sender.send(RpcUpdate {
-            app_id: self.discord_app_id_input.clone(),
-            activity: p.activity(unix_timestamp_now()),
-        });
-        self.rpc_sent = Some((p, Instant::now()));
+        let app_id = self.discord_app_id_input.clone();
+        let mut b = self.bg();
+        b.presence_base = Some(crate::rich_presence::Presence { music: None, ..p.clone() });
+        b.rpc_app_id = app_id;
+        b.tick_rpc(p);
     }
 }
 
@@ -2220,10 +2227,10 @@ impl AppMonitor {
                 ui.add_space(6.0);
                 let state = if live_track.is_none() {
                     "Nothing playing. Start Spotify or any media player.".to_string()
-                } else if self.chatbox_last_sent.is_empty() {
+                } else if self.bg().chat_last_sent.is_empty() {
                     "Ready.".to_string()
                 } else {
-                    format!("Last sent {} s ago.", self.chatbox_last_send.elapsed().as_secs())
+                    format!("Last sent {} s ago.", self.bg().chat_last_send.elapsed().as_secs())
                 };
                 ui.label(label_dim(state));
             });
@@ -2349,6 +2356,203 @@ fn playspace_page(ui: &mut egui::Ui) {
 }
 
 // ── Page header + small shared pieces ─────────────────────────────────────────
+/// State of the pop-out mini player, shared with its own viewport.
+#[derive(Default)]
+struct MiniShared {
+    open: bool,
+    pos: Option<egui::Pos2>,
+    pos_dirty: bool,
+    seek_drag: Option<f32>,
+    /// Cover texture for the current track key.
+    art: Option<(String, egui::TextureHandle)>,
+    /// Key being loaded, and the decoded result once ready.
+    art_loading: String,
+    art_ready: Option<(String, Option<image::RgbaImage>)>,
+}
+
+fn mini_player_ui(ctx: &egui::Context, shared: &std::sync::Arc<std::sync::Mutex<MiniShared>>) {
+    let np = crate::player::current();
+    let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Cover: loaded on a worker thread, keyed like the main window's.
+    let key = np.as_ref().and_then(|n| n.art.as_ref().map(|(k, _)| k.clone())).unwrap_or_default();
+    if let Some((k, img)) = m.art_ready.take() {
+        m.art = img.filter(|_| k == key).map(|img| {
+            let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            (k, ctx.load_texture("mini_cover", ci, egui::TextureOptions::LINEAR))
+        });
+    }
+    if m.art.as_ref().map_or(true, |(k, _)| *k != key) && m.art_loading != key {
+        m.art_loading = key.clone();
+        m.art = None;
+        if let Some((k, src)) = np.as_ref().and_then(|n| n.art.clone()) {
+            let shared = shared.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let bytes = match src {
+                    crate::player::CoverSrc::Bytes(b) => Some(b.to_vec()),
+                    crate::player::CoverSrc::Url(u) => reqwest::blocking::get(&u).and_then(|r| r.bytes()).ok().map(|b| b.to_vec()),
+                };
+                let img = bytes
+                    .and_then(|b| image::load_from_memory(&b).ok())
+                    .map(|i| i.resize(160, 160, image::imageops::FilterType::Triangle).to_rgba8());
+                shared.lock().unwrap_or_else(|e| e.into_inner()).art_ready = Some((k, img));
+                ctx.request_repaint_of(egui::ViewportId::from_hash_of("chocola_mini_player"));
+            });
+        }
+    }
+
+    let mut action = CompactAction::None;
+    if ctx.input(|i| i.viewport().close_requested()) {
+        action = CompactAction::Close;
+    }
+    let tex = m.art.as_ref().map(|(_, t)| t.clone());
+    let mut seek = None;
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::none()
+                .fill(t().card)
+                .stroke(egui::Stroke::new(1.0, t().border))
+                .inner_margin(egui::Margin::same(14.0)),
+        )
+        .show(ctx, |ui| {
+            // Drag the window by any empty spot.
+            let bg = ui.interact(ui.max_rect().expand(14.0), egui::Id::new("mini_drag"), egui::Sense::click_and_drag());
+            if bg.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            let (a, s) = compact_ui(ui, &np, tex.as_ref(), &mut m.seek_drag, true);
+            if a != CompactAction::None {
+                action = a;
+            }
+            seek = s;
+        });
+    if let (Some(n), Some(secs)) = (&np, seek) {
+        crate::player::seek(n, secs);
+    }
+    if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+        if m.pos != Some(r.min) {
+            m.pos = Some(r.min);
+            m.pos_dirty = true;
+        }
+    }
+    if m.pos_dirty && !ctx.input(|i| i.pointer.any_down()) {
+        m.pos_dirty = false;
+        save_mini_player(m.open, m.pos);
+    }
+    match action {
+        CompactAction::Close => {
+            m.open = false;
+            save_mini_player(false, m.pos);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        CompactAction::OpenApp => {
+            crate::win_util::focus_main_window();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        _ => {}
+    }
+    // Progress moves, and track changes show up, without any input.
+    let fast = np.as_ref().map_or(false, |n| n.track.playing) || m.seek_drag.is_some();
+    ctx.request_repaint_after(Duration::from_millis(if fast { 200 } else { 1000 }));
+}
+
+/// Slim one-row player: cover, title/artist with a thin seek bar, and
+/// transport. Used on short windows and in the mini player (`mini` adds
+/// "back to Chocola" and close buttons). Returns the clicked action and a
+/// seek target in seconds.
+fn compact_ui(
+    ui: &mut egui::Ui,
+    np: &Option<crate::player::NowPlaying>,
+    tex: Option<&egui::TextureHandle>,
+    seek_drag: &mut Option<f32>,
+    mini: bool,
+) -> (CompactAction, Option<f64>) {
+    let mut action = CompactAction::None;
+    let mut seek = None;
+    let art = 64.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(art), egui::Sense::hover());
+        paint_cover(ui.painter(), rect, tex, 10.0);
+
+        let side_w = 28.0 + 14.0;
+        let transport_w = 2.0 * 34.0 + 48.0 + 2.0 * 8.0;
+        let mid_w = (ui.available_width() - transport_w - side_w - 14.0).max(80.0);
+        ui.allocate_ui_with_layout(egui::vec2(mid_w, art), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(mid_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let Some(n) = np else {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Nothing playing").size(15.0).strong().color(t().text));
+                ui.label(label_dim("Play something in any music app."));
+                return;
+            };
+            let tr = &n.track;
+            ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(15.0).strong().color(t().text)).truncate(true));
+            let dur = tr.duration_s;
+            let shown = seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
+            let time = if dur > 0.0 {
+                format!("{} / {}", fmt_secs_short(shown), fmt_secs_short(dur))
+            } else {
+                fmt_secs_short(shown)
+            };
+            ui.horizontal(|ui| {
+                let tw = text_w(ui, &time, 11.5) + 4.0;
+                ui.add_sized(
+                    [ui.available_width() - tw - 8.0, 16.0],
+                    egui::Label::new(egui::RichText::new(if mini { tr.artist.clone() } else { format!("{}  ·  {}", tr.artist, n.app) }).size(12.0).color(t().text_dim)).truncate(true),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(time).size(11.5).monospace().color(t().text_muted));
+                });
+            });
+            ui.add_space(4.0);
+            if dur > 0.0 {
+                let frac = (tr.position_s / dur) as f32;
+                if let Some(f) = seek_bar(ui, frac, seek_drag, true) {
+                    seek = Some(f as f64 * dur);
+                }
+            }
+        });
+
+        ui.allocate_ui_with_layout(egui::vec2(transport_w, art), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let Some(n) = np else { return };
+            let tr = &n.track;
+            let mut cmd = None;
+            if round_button(ui, ICON_PREV, 17.0, false).on_hover_text("Previous").clicked() {
+                cmd = Some(crate::player::Cmd::Prev);
+            }
+            if round_button(ui, if tr.playing { ICON_PAUSE } else { ICON_PLAY }, 24.0, true).clicked() {
+                cmd = Some(crate::player::Cmd::TogglePlay);
+            }
+            if round_button(ui, ICON_NEXT, 17.0, false).on_hover_text("Next").clicked() {
+                cmd = Some(crate::player::Cmd::Next);
+            }
+            if let Some(cmd) = cmd {
+                crate::player::send(n.source, cmd, tr.playing);
+            }
+        });
+
+        if mini {
+            ui.allocate_ui_with_layout(egui::vec2(28.0, art), egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if mini_icon(ui, "\u{F0156}").on_hover_text("Close mini player").clicked() {
+                    action = CompactAction::Close;
+                }
+                if mini_icon(ui, "\u{F0293}").on_hover_text("Back to Chocola").clicked() {
+                    action = CompactAction::OpenApp;
+                }
+            });
+        } else if mini_icon(ui, "\u{F03CC}").on_hover_text("Pop out a mini player").clicked() {
+            action = CompactAction::PopOut;
+        }
+    });
+    (action, seek)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum CompactAction {
     None,
@@ -3182,9 +3386,8 @@ impl AppMonitor {
     }
 
     fn seek_to(&mut self, n: &crate::player::NowPlaying, secs: f64) {
-        let tr = &n.track;
         {
-            crate::player::send(n.source, crate::player::Cmd::Seek(secs), tr.playing);
+            crate::player::seek(n, secs);
             // Show the new position right away instead of waiting for a poll.
             match n.source {
                 crate::player::Source::Spotify => {
@@ -3303,9 +3506,9 @@ impl AppMonitor {
                                 .color(if tr.playing { t().accent } else { t().text_muted }),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if self.mini_open { "\u{F05AD}  Close mini player" } else { "\u{F03CC}  Mini player" };
+                            let label = if self.mini_is_open() { "\u{F05AD}  Close mini player" } else { "\u{F03CC}  Mini player" };
                             if ui.small_button(label).on_hover_text("A small always-on-top player you can drag anywhere").clicked() {
-                                let open = !self.mini_open;
+                                let open = !self.mini_is_open();
                                 self.set_mini(open);
                             }
                         });
@@ -3359,7 +3562,7 @@ impl AppMonitor {
         });
         self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
         if inner.inner == CompactAction::PopOut {
-            let open = !self.mini_open;
+            let open = !self.mini_is_open();
             self.set_mini(open);
         }
     }
@@ -3389,101 +3592,37 @@ impl AppMonitor {
         });
     }
 
-    /// Slim one-row player: cover, title/artist with a thin seek bar, and
-    /// transport. Used on short windows and in the mini player (`mini` adds
-    /// "back to Chocola" and close buttons).
+    /// Slim one-row player (see `compact_ui`) with this window's cover.
     fn player_compact(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, mini: bool) -> CompactAction {
-        let mut action = CompactAction::None;
-        let art = 64.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            let tex = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| a.tex.clone());
-            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(art), egui::Sense::hover());
-            paint_cover(ui.painter(), rect, tex.as_ref(), 10.0);
-
-            let side_w = 28.0 + 14.0;
-            let transport_w = 2.0 * 34.0 + 48.0 + 2.0 * 8.0;
-            let mid_w = (ui.available_width() - transport_w - side_w - 14.0).max(80.0);
-            ui.allocate_ui_with_layout(egui::vec2(mid_w, art), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(mid_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let Some(n) = np else {
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new("Nothing playing").size(15.0).strong().color(t().text));
-                    ui.label(label_dim("Play something in any music app."));
-                    return;
-                };
-                let tr = &n.track;
-                ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(15.0).strong().color(t().text)).truncate(true));
-                let dur = tr.duration_s;
-                let shown = self.seek_drag.map(|f| f as f64 * dur).unwrap_or(tr.position_s);
-                let time = if dur > 0.0 {
-                    format!("{} / {}", fmt_secs_short(shown), fmt_secs_short(dur))
-                } else {
-                    fmt_secs_short(shown)
-                };
-                ui.horizontal(|ui| {
-                    let tw = text_w(ui, &time, 11.5) + 4.0;
-                    ui.add_sized(
-                        [ui.available_width() - tw - 8.0, 16.0],
-                        egui::Label::new(egui::RichText::new(if mini { tr.artist.clone() } else { format!("{}  ·  {}", tr.artist, n.app) }).size(12.0).color(t().text_dim)).truncate(true),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(time).size(11.5).monospace().color(t().text_muted));
-                    });
-                });
-                ui.add_space(4.0);
-                if dur > 0.0 {
-                    let frac = (tr.position_s / dur) as f32;
-                    if let Some(f) = seek_bar(ui, frac, &mut self.seek_drag, true) {
-                        self.seek_to(n, f as f64 * dur);
-                    }
-                }
-            });
-
-            ui.allocate_ui_with_layout(egui::vec2(transport_w, art), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let Some(n) = np else { return };
-                let tr = &n.track;
-                let mut cmd = None;
-                if round_button(ui, ICON_PREV, 17.0, false).on_hover_text("Previous").clicked() {
-                    cmd = Some(crate::player::Cmd::Prev);
-                }
-                if round_button(ui, if tr.playing { ICON_PAUSE } else { ICON_PLAY }, 24.0, true).clicked() {
-                    cmd = Some(crate::player::Cmd::TogglePlay);
-                }
-                if round_button(ui, ICON_NEXT, 17.0, false).on_hover_text("Next").clicked() {
-                    cmd = Some(crate::player::Cmd::Next);
-                }
-                if let Some(cmd) = cmd {
-                    crate::player::send(n.source, cmd, tr.playing);
-                }
-            });
-
-            if mini {
-                ui.allocate_ui_with_layout(egui::vec2(28.0, art), egui::Layout::top_down(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    if mini_icon(ui, "\u{F0156}").on_hover_text("Close mini player").clicked() {
-                        action = CompactAction::Close;
-                    }
-                    if mini_icon(ui, "\u{F0293}").on_hover_text("Back to Chocola").clicked() {
-                        action = CompactAction::OpenApp;
-                    }
-                });
-            } else if mini_icon(ui, "\u{F03CC}").on_hover_text("Pop out a mini player").clicked() {
-                action = CompactAction::PopOut;
-            }
-        });
+        let tex = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| a.tex.clone());
+        let (action, seek) = compact_ui(ui, np, tex.as_ref(), &mut self.seek_drag, mini);
+        if let (Some(n), Some(secs)) = (np, seek) {
+            self.seek_to(n, secs);
+        }
         action
     }
 
-    /// Always-on-top mini player window you can drag anywhere (its own OS
-    /// window, so it stays when Chocola is minimised).
+    fn mini_is_open(&self) -> bool {
+        self.mini.lock().map_or(false, |m| m.open)
+    }
+
+    fn set_mini(&mut self, open: bool) {
+        let mut m = self.mini.lock().unwrap_or_else(|e| e.into_inner());
+        m.open = open;
+        save_mini_player(open, m.pos);
+    }
+
+    /// Always-on-top mini player you can drag anywhere. A deferred viewport
+    /// with its own state, so it keeps playing, updating and taking clicks
+    /// while the main window is minimised (eframe stops `update` then).
     fn mini_player(&mut self, ctx: &egui::Context) {
-        if !self.mini_open {
+        let (open, pos) = {
+            let m = self.mini.lock().unwrap_or_else(|e| e.into_inner());
+            (m.open, m.pos)
+        };
+        if !open {
             return;
         }
-        let np = self.now_playing();
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Chocola · Now playing")
             .with_inner_size([480.0, 92.0])
@@ -3492,60 +3631,13 @@ impl AppMonitor {
             .with_max_inner_size([900.0, 92.0])
             .with_decorations(false)
             .with_always_on_top();
-        if let Some(pos) = self.mini_pos {
+        if let Some(pos) = pos {
             builder = builder.with_position(pos);
         }
-        let mut action = CompactAction::None;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("chocola_mini_player"), builder, |ctx, _class| {
-            if ctx.input(|i| i.viewport().close_requested()) {
-                action = CompactAction::Close;
-            }
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::none()
-                        .fill(t().card)
-                        .stroke(egui::Stroke::new(1.0, t().border))
-                        .inner_margin(egui::Margin::same(14.0)),
-                )
-                .show(ctx, |ui| {
-                    // Drag the window by any empty spot.
-                    let bg = ui.interact(ui.max_rect().expand(14.0), egui::Id::new("mini_drag"), egui::Sense::click_and_drag());
-                    if bg.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    let a = self.player_compact(ui, &np, true);
-                    if !matches!(a, CompactAction::None) {
-                        action = a;
-                    }
-                });
-            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
-                if self.mini_pos != Some(r.min) {
-                    self.mini_pos = Some(r.min);
-                    self.mini_pos_dirty = true;
-                }
-            }
-            if np.as_ref().map_or(false, |n| n.track.playing) || self.seek_drag.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
+        let shared = self.mini.clone();
+        ctx.show_viewport_deferred(egui::ViewportId::from_hash_of("chocola_mini_player"), builder, move |ctx, _class| {
+            mini_player_ui(ctx, &shared);
         });
-        if self.mini_pos_dirty && !ctx.input(|i| i.pointer.any_down()) {
-            self.mini_pos_dirty = false;
-            save_mini_player(self.mini_open, self.mini_pos);
-        }
-        match action {
-            CompactAction::Close => self.set_mini(false),
-            CompactAction::OpenApp => {
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-                self.selected_section = MenuSection::Music;
-            }
-            _ => {}
-        }
-    }
-
-    fn set_mini(&mut self, open: bool) {
-        self.mini_open = open;
-        save_mini_player(open, self.mini_pos);
     }
 
     /// The one chatbox sender for music (Spotify or any app), using the

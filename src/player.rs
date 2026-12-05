@@ -3,8 +3,8 @@
 //! progress), otherwise whatever Windows media session is playing. Transport
 //! commands go back to the same source, and covers load off the UI thread.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use image::RgbaImage;
@@ -52,6 +52,141 @@ pub fn pick(spotify: Option<NowPlaying>, session: Option<NowPlaying>) -> Option<
     } else {
         session
     }
+}
+
+/// The one "now playing": Spotify (Web API) or the Windows media session,
+/// with positions advanced from when each was polled.
+pub fn compose(
+spotify_np: Option<&crate::rspotify::NowPlayingInfo>,
+spotify_at: Instant,
+media: Option<&crate::media::MediaInfo>,
+media_at: Instant,
+) -> Option<NowPlaying> {
+    // Polls arrive every 2 s; advance positions locally so bars move smoothly.
+    let advance = |pos: f64, dur: f64, playing: bool, since: Instant| {
+        let p = if playing { pos + since.elapsed().as_secs_f64() } else { pos };
+        if dur > 0.0 { p.min(dur) } else { p }
+    };
+    let spotify = spotify_np.filter(|np| !np.song_name.is_empty()).map(|np| {
+        let dur = np.duration_ms as f64 / 1000.0;
+        NowPlaying {
+            track: crate::chatbox::Track {
+                title: np.song_name.clone(),
+                artist: np.artist.clone(),
+                position_s: advance(np.progress_ms as f64 / 1000.0, dur, np.is_playing, spotify_at),
+                duration_s: dur,
+                playing: np.is_playing,
+            },
+            album: np.album.clone(),
+            source: Source::Spotify,
+            app: "Spotify".into(),
+            uri: np.track_uri.clone(),
+            art: np.album_art_url.clone().map(|u| (format!("np:{u}"), CoverSrc::Url(u))),
+            art_url: np.album_art_url.clone().filter(|u| u.starts_with("https://")),
+            link: np
+                .track_uri
+                .as_deref()
+                .and_then(|u| u.strip_prefix("spotify:track:"))
+                .map(|id| ("Spotify".to_string(), format!("https://open.spotify.com/track/{id}"))),
+        }
+    });
+    let session = media.filter(|m| !m.title.is_empty()).map(|m| {
+        let app = m.app_name();
+        // The real length / public cover / link, looked up once per song.
+        let found = crate::track_info::get(&app, &m.title, &m.artist, if m.timeline_ok { m.duration_secs } else { 0.0 });
+        let looked_up = found.as_ref().map_or(0.0, |f| f.duration_s);
+        let dur = if !m.timeline_ok {
+            looked_up
+        } else if crate::track_info::is_browser(&app) && looked_up > 0.0 && (looked_up - m.duration_secs).abs() > 3.0 {
+            // Browsers sometimes keep the previous video's length.
+            looked_up
+        } else {
+            m.duration_secs
+        };
+        NowPlaying {
+            track: crate::chatbox::Track {
+                title: m.title.clone(),
+                artist: m.artist.clone(),
+                position_s: advance(m.position_secs, dur, m.is_playing, media_at),
+                duration_s: dur,
+                playing: m.is_playing,
+            },
+            album: m.album.clone(),
+            source: Source::Session,
+            app,
+            uri: None,
+            art: match (&m.thumbnail, found.as_ref().and_then(|f| f.art_url.clone())) {
+                (Some(b), _) => Some((
+                    format!("np:{}\u{1}{}\u{1}{}\u{1}{}", m.source_app, m.title, m.artist, b.len()),
+                    CoverSrc::Bytes(b.clone()),
+                )),
+                (None, Some(u)) => Some((format!("np:{u}"), CoverSrc::Url(u))),
+                (None, None) => None,
+            },
+            art_url: found.as_ref().and_then(|f| f.art_url.clone()),
+            link: found.as_ref().and_then(|f| f.page_url.clone().map(|u| (f.service.to_string(), u))),
+        }
+    });
+    pick(spotify, session)
+}
+
+
+// ── Hub: latest polls, readable without the UI ────────────────────────────
+//
+// The main window stops updating while it's minimised (eframe skips redraws),
+// so the mini player and the background ticker read the polls from here.
+
+struct Hub {
+    spotify: Option<crate::rspotify::NowPlayingInfo>,
+    spotify_at: Instant,
+    media: Option<crate::media::MediaInfo>,
+    media_at: Instant,
+}
+
+static HUB: Mutex<Option<Hub>> = Mutex::new(None);
+
+fn with_hub<R>(f: impl FnOnce(&mut Hub) -> R) -> R {
+    let mut g = HUB.lock().unwrap_or_else(|e| e.into_inner());
+    let h = g.get_or_insert_with(|| Hub { spotify: None, spotify_at: Instant::now(), media: None, media_at: Instant::now() });
+    f(h)
+}
+
+pub fn hub_set_spotify(np: Option<crate::rspotify::NowPlayingInfo>) {
+    with_hub(|h| {
+        h.spotify = np;
+        h.spotify_at = Instant::now();
+    });
+}
+
+pub fn hub_set_media(m: Option<crate::media::MediaInfo>) {
+    with_hub(|h| {
+        h.media = m;
+        h.media_at = Instant::now();
+    });
+}
+
+/// Now playing from the latest polls (no UI needed).
+pub fn current() -> Option<NowPlaying> {
+    with_hub(|h| compose(h.spotify.as_ref(), h.spotify_at, h.media.as_ref(), h.media_at))
+}
+
+/// Seek, and show the new position right away in the hub.
+pub fn seek(n: &NowPlaying, secs: f64) {
+    send(n.source, Cmd::Seek(secs), n.track.playing);
+    with_hub(|h| match n.source {
+        Source::Spotify => {
+            if let Some(sp) = h.spotify.as_mut() {
+                sp.progress_ms = (secs * 1000.0) as u64;
+                h.spotify_at = Instant::now();
+            }
+        }
+        Source::Session => {
+            if let Some(m) = h.media.as_mut() {
+                m.position_secs = secs;
+                h.media_at = Instant::now();
+            }
+        }
+    });
 }
 
 /// Sends `cmd` to `source` on a background thread (network / COM calls

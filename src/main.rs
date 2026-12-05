@@ -5,6 +5,7 @@ mod rspotify;
 mod ytdl;
 mod weather;
 mod media;
+mod win_util;
 mod track_info;
 mod fonts;
 mod rich_presence;
@@ -31,6 +32,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    // One Chocola at a time: a second launch just brings the first forward.
+    if win_util::another_instance_running() {
+        win_util::focus_other_instance();
+        return Ok(());
+    }
+
     dotenv::dotenv().ok();
 
     // Setup Ctrl+C handler

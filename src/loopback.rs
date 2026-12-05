@@ -16,7 +16,7 @@ use rosc::{decoder, encoder, OscMessage, OscPacket, OscType};
 use serde::{Deserialize, Serialize};
 use windows::core::GUID;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    eCapture, eConsole, eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
@@ -77,20 +77,24 @@ fn now_ms() -> u64 {
     START.elapsed().as_millis() as u64
 }
 
-/// Spectrum for a music visualizer (32 bins, 0..1, smoothed). Calling this
-/// keeps loopback capture running for a moment even when Shader Audio OSC is
-/// off, so a visualizer only costs anything while it's on screen.
+/// Spectrum for the music visualizer (32 bins, 0..1, smoothed) of what's
+/// playing on the default output device — what you hear in your headphones —
+/// regardless of the device picked for Shader Audio (often a Voicemeeter bus
+/// that carries the mic). Calling this keeps its own loopback capture running
+/// for a moment, so it only costs anything while a visualizer is on screen.
 pub fn visualizer_spectrum() -> [f32; 32] {
     VIS_WANTED_MS.store(now_ms().max(1), Ordering::Relaxed);
     VIS.lock().map(|v| v.0).unwrap_or([0.0; 32])
 }
 
-/// Capture runs for Shader Audio OSC or a visible visualizer.
+fn vis_wanted() -> bool {
+    let w = VIS_WANTED_MS.load(Ordering::Relaxed);
+    w != 0 && now_ms().saturating_sub(w) < VIS_LINGER_MS
+}
+
+/// Shader Audio capture runs only for Shader Audio.
 fn capture_wanted() -> bool {
-    ENABLED.load(Ordering::Relaxed) || {
-        let w = VIS_WANTED_MS.load(Ordering::Relaxed);
-        w != 0 && now_ms().saturating_sub(w) < VIS_LINGER_MS
-    }
+    ENABLED.load(Ordering::Relaxed)
 }
 
 /// 32 log-spaced spectrum bins from an FFT magnitude buffer (128 linear bins
@@ -111,14 +115,28 @@ pub fn publish_spectrum(mags: &[f32]) {
             }
             *slot = if mx > *slot { *slot + (mx - *slot) * 0.6 } else { *slot * 0.86 + mx * 0.14 };
         }
-        if let Ok(mut vis) = VIS.lock() {
-            // Running peak falls by half in ~2 s at 60 Hz.
-            let peak = s.iter().cloned().fold(0.0, f32::max).max(vis.1 * 0.994);
-            vis.1 = peak;
-            let scale = 1.0 / peak.max(VIS_FLOOR);
-            for (o, v) in vis.0.iter_mut().zip(s.iter()) {
-                *o = (v * scale).min(1.0);
-            }
+    }
+}
+
+/// Music visualizer bins from its own capture (same folding and feel as
+/// `publish_spectrum`, normalised to the recent peak so bars fill the height
+/// at any volume).
+fn publish_vis(mags: &[f32], smooth: &mut [f32; 32]) {
+    for (i, slot) in smooth.iter_mut().enumerate() {
+        let (lo, hi) = (spectrum_bin_lo(i), spectrum_bin_hi(i));
+        if hi <= lo {
+            continue;
+        }
+        let mx = mags[lo..hi.min(mags.len())].iter().cloned().fold(0.0, f32::max);
+        *slot = if mx > *slot { *slot + (mx - *slot) * 0.6 } else { *slot * 0.86 + mx * 0.14 };
+    }
+    if let Ok(mut vis) = VIS.lock() {
+        // Running peak falls by half in ~2 s at 60 Hz.
+        let peak = smooth.iter().cloned().fold(0.0, f32::max).max(vis.1 * 0.994);
+        vis.1 = peak;
+        let scale = 1.0 / peak.max(VIS_FLOOR);
+        for (o, v) in vis.0.iter_mut().zip(smooth.iter()) {
+            *o = (v * scale).min(1.0);
         }
     }
 }
@@ -663,6 +681,116 @@ pub fn spawn() {
         .name("chocola-loopback".into())
         .spawn(capture_thread)
         .expect("loopback thread");
+    std::thread::Builder::new()
+        .name("chocola-music-vis".into())
+        .spawn(vis_thread)
+        .expect("visualizer thread");
+}
+
+/// Captures the default output device (eMultimedia, what music apps use)
+/// for the music visualizer, restarting when Windows' default changes.
+fn vis_thread() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mut logged_err = String::new();
+    loop {
+        if !vis_wanted() {
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        if let Err(e) = unsafe { vis_session() } {
+            let msg = format!("{e}");
+            if msg != logged_err {
+                eprintln!("[Visualizer] capture error: {msg}");
+                logged_err = msg;
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        if let Ok(mut vis) = VIS.lock() {
+            *vis = ([0.0; 32], 0.0);
+        }
+    }
+}
+
+unsafe fn default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    let d = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+    pwstr_to_string(d.GetId().ok()?.0)
+}
+
+unsafe fn vis_session() -> windows::core::Result<()> {
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+    let dev_id = pwstr_to_string(device.GetId()?.0).unwrap_or_default();
+    let name = get_device_friendly_name(&device);
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+    let mix = client.GetMixFormat()?;
+    if mix.is_null() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    let fmt = *mix;
+    let (channels, bits, block, sample_rate) = (fmt.nChannels.max(1) as usize, fmt.wBitsPerSample, fmt.nBlockAlign as usize, fmt.nSamplesPerSec);
+    let is_float = is_float_format(mix);
+    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000, 0, mix, None);
+    CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
+    init?;
+    let capture: IAudioCaptureClient = client.GetService()?;
+    client.Start()?;
+    println!("[Visualizer] Listening to '{name}' (default output)");
+
+    let mut samples: Vec<f32> = Vec::with_capacity(FFT_N * 4);
+    let mut owned: Vec<u8> = Vec::new();
+    let mut smooth = [0.0f32; 32];
+    let mut last = Instant::now();
+    let mut checked = Instant::now();
+    while vis_wanted() {
+        // Follow Windows when the default output changes (headphones ↔ speakers).
+        if checked.elapsed() >= Duration::from_secs(2) {
+            checked = Instant::now();
+            if default_render_id(&enumerator).map_or(false, |id| id != dev_id) {
+                break;
+            }
+        }
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let (mut frames, mut flags) = (0u32, 0u32);
+        match capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
+            Ok(()) if !data.is_null() && frames > 0 => {
+                owned.clear();
+                owned.extend_from_slice(std::slice::from_raw_parts(data, frames as usize * block));
+                let _ = capture.ReleaseBuffer(frames);
+                if flags & 1 != 0 {
+                    samples.extend(std::iter::repeat(0.0).take(frames as usize));
+                } else {
+                    decode_mono(&owned, channels, bits, is_float, &mut samples);
+                }
+            }
+            Ok(()) => {
+                let _ = capture.ReleaseBuffer(0);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(e) => {
+                let _ = client.Stop();
+                return Err(e);
+            }
+        }
+        if last.elapsed() >= Duration::from_millis(16) {
+            last = Instant::now();
+            if samples.len() > FFT_N {
+                let excess = samples.len() - FFT_N;
+                samples.drain(..excess);
+            }
+            if samples.len() >= FFT_N {
+                let (_, mags) = analyze_bands(&samples[..FFT_N], sample_rate);
+                samples.clear();
+                publish_vis(&mags, &mut smooth);
+            } else {
+                // Nothing playing: let the bars fall.
+                publish_vis(&[0.0; SPEC_BINS], &mut smooth);
+            }
+        }
+    }
+    let _ = client.Stop();
+    Ok(())
 }
 
 fn capture_thread() {
@@ -937,9 +1065,6 @@ unsafe fn run_session_inner() -> windows::core::Result<()> {
     LEVEL_BITS.store(0, Ordering::Relaxed);
     if let Ok(mut sp) = SPECTRUM.lock() {
         *sp = [0.0; 32];
-    }
-    if let Ok(mut vis) = VIS.lock() {
-        *vis = ([0.0; 32], 0.0);
     }
     if let Some(ref sock) = socket {
         send_amp(sock, 0.0);
