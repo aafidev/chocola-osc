@@ -34,7 +34,12 @@ struct Search {
     found: Option<HWND>,
 }
 
-unsafe fn exe_name(pid: u32) -> Option<String> {
+/// Full path of a process's executable.
+pub fn exe_name(pid: u32) -> Option<String> {
+    unsafe { exe_name_inner(pid) }
+}
+
+unsafe fn exe_name_inner(pid: u32) -> Option<String> {
     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut buf = [0u16; 520];
     let mut len = buf.len() as u32;

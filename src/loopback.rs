@@ -718,59 +718,246 @@ unsafe fn default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> 
     pwstr_to_string(d.GetId().ok()?.0)
 }
 
-unsafe fn vis_session() -> windows::core::Result<()> {
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-    let dev_id = pwstr_to_string(device.GetId()?.0).unwrap_or_default();
-    let name = get_device_friendly_name(&device);
-    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    let mix = client.GetMixFormat()?;
-    if mix.is_null() {
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+/// Executable stem to look for, from the now-playing app ("Firefox" →
+/// "firefox", "Edge" → "msedge").
+fn app_exe_key(app: &str) -> Option<String> {
+    let k = match app {
+        "" => return None,
+        "Edge" => "msedge".to_string(),
+        "YouTube Music" => "youtube".to_string(),
+        "Media Player" => "media".to_string(),
+        "Apple Music" => "applemusic".to_string(),
+        a => a.to_lowercase().replace(' ', ""),
+    };
+    Some(k)
+}
+
+/// Where the visualizer listens.
+#[derive(Clone, Debug, PartialEq)]
+enum VisTarget {
+    /// The now-playing app's own audio (process loopback, Windows 10 2004+).
+    /// Works whatever device it plays on — including Voicemeeter's virtual
+    /// inputs, whose endpoint loopback is always silent.
+    Process(u32),
+    /// Endpoint loopback of an output device (fallback).
+    Endpoint(String),
+}
+
+/// The audio-session process of the now-playing app (Spotify, the browser…):
+/// the session with that executable, active ones first.
+unsafe fn session_pid_for_app(enumerator: &IMMDeviceEnumerator, key: &str) -> Option<u32> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2};
+    let col = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+    let mut inactive = None;
+    let mut names: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    for i in 0..col.GetCount().ok()? {
+        let Ok(dev) = col.Item(i) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(sessions) = mgr.GetSessionEnumerator() else { continue };
+        for j in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(ctl) = sessions.GetSession(j) else { continue };
+            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = ctl2.GetProcessId() else { continue };
+            if pid == 0 {
+                continue;
+            }
+            let is_app = *names.entry(pid).or_insert_with(|| {
+                crate::win_util::exe_name(pid)
+                    .and_then(|p| p.rsplit(['\\', '/']).next().map(|f| f.to_lowercase()))
+                    .map_or(false, |f| f.trim_end_matches(".exe").contains(key))
+            });
+            if !is_app {
+                continue;
+            }
+            if ctl.GetState().map_or(false, |s| s == AudioSessionStateActive) {
+                return Some(pid);
+            }
+            inactive.get_or_insert(pid);
+        }
     }
-    let fmt = *mix;
-    let (channels, bits, block, sample_rate) = (fmt.nChannels.max(1) as usize, fmt.wBitsPerSample, fmt.nBlockAlign as usize, fmt.nSamplesPerSec);
-    let is_float = is_float_format(mix);
-    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000, 0, mix, None);
-    CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
-    init?;
+    inactive
+}
+
+unsafe fn vis_target(enumerator: &IMMDeviceEnumerator) -> Option<VisTarget> {
+    let app = crate::player::current().map(|n| n.app).unwrap_or_default();
+    if let Some(pid) = app_exe_key(&app).and_then(|k| session_pid_for_app(enumerator, &k)) {
+        return Some(VisTarget::Process(pid));
+    }
+    default_render_id(enumerator).map(VisTarget::Endpoint)
+}
+
+#[windows::core::implement(windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler)]
+struct ActivateDone(std::sync::mpsc::Sender<()>);
+
+impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl for ActivateDone {
+    fn ActivateCompleted(
+        &self,
+        _op: Option<&windows::Win32::Media::Audio::IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// An IAudioClient capturing `pid`'s process tree.
+unsafe fn process_loopback_client(pid: u32) -> windows::core::Result<IAudioClient> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        ActivateAudioInterfaceAsync, IActivateAudioInterfaceCompletionHandler, AUDIOCLIENT_ACTIVATION_PARAMS,
+        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    };
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // PROPVARIANT { vt: VT_BLOB, blob: { cbSize, pBlobData } } laid out by hand
+    // (windows-core keeps its raw PROPVARIANT private).
+    #[repr(C)]
+    struct BlobVariant {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        cb: u32,
+        data: *mut u8,
+    }
+    let var = BlobVariant {
+        vt: 65, // VT_BLOB
+        r1: 0,
+        r2: 0,
+        r3: 0,
+        cb: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+        data: &mut params as *mut _ as *mut u8,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = ActivateDone(tx).into();
+    let op = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        &IAudioClient::IID,
+        Some(&var as *const BlobVariant as *const windows::core::PROPVARIANT),
+        &handler,
+    )?;
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let mut hr = windows::core::HRESULT(0);
+    let mut unk: Option<windows::core::IUnknown> = None;
+    op.GetActivateResult(&mut hr, &mut unk)?;
+    hr.ok()?;
+    unk.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?.cast()
+}
+
+unsafe fn vis_session() -> windows::core::Result<()> {
+    use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let target = vis_target(&enumerator).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+
+    let event = CreateEventW(None, false, false, None)?;
+    let (client, channels, bits, block, sample_rate, is_float, label) = match &target {
+        VisTarget::Process(pid) => {
+            let client = process_loopback_client(*pid)?;
+            // Process loopback has no mix format; ask for 48 kHz stereo float.
+            let fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 48_000 * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                200_000,
+                0,
+                &fmt,
+                None,
+            )?;
+            let exe = crate::win_util::exe_name(*pid).and_then(|p| p.rsplit('\\').next().map(String::from)).unwrap_or_default();
+            (client, 2usize, 32u16, 8usize, 48_000u32, true, format!("{exe} (pid {pid})"))
+        }
+        VisTarget::Endpoint(id) => {
+            let device = enumerator.GetDevice(windows::core::PCWSTR(windows::core::HSTRING::from(id.as_str()).as_ptr()))?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let mix = client.GetMixFormat()?;
+            let fmt = *mix;
+            let is_float = is_float_format(mix);
+            let init = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                200_000,
+                0,
+                mix,
+                None,
+            );
+            CoTaskMemFree(Some(mix as *const _ as *const std::ffi::c_void));
+            init?;
+            (
+                client,
+                fmt.nChannels.max(1) as usize,
+                fmt.wBitsPerSample,
+                fmt.nBlockAlign as usize,
+                fmt.nSamplesPerSec,
+                is_float,
+                get_device_friendly_name(&device),
+            )
+        }
+    };
+    client.SetEventHandle(event)?;
     let capture: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
-    println!("[Visualizer] Listening to '{name}' (default output)");
+    println!("[Visualizer] Listening to {label}");
 
     let mut samples: Vec<f32> = Vec::with_capacity(FFT_N * 4);
     let mut owned: Vec<u8> = Vec::new();
     let mut smooth = [0.0f32; 32];
     let mut last = Instant::now();
     let mut checked = Instant::now();
-    while vis_wanted() {
-        // Follow Windows when the default output changes (headphones ↔ speakers).
+    let mut got_audio = Instant::now();
+    let result = loop {
+        if !vis_wanted() {
+            break Ok(());
+        }
+        // Follow the music: another app started playing, or the default changed.
         if checked.elapsed() >= Duration::from_secs(2) {
             checked = Instant::now();
-            if default_render_id(&enumerator).map_or(false, |id| id != dev_id) {
-                break;
+            if vis_target(&enumerator).map_or(false, |t| t != target) {
+                break Ok(());
             }
         }
-        let mut data: *mut u8 = std::ptr::null_mut();
-        let (mut frames, mut flags) = (0u32, 0u32);
-        match capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
-            Ok(()) if !data.is_null() && frames > 0 => {
-                owned.clear();
-                owned.extend_from_slice(std::slice::from_raw_parts(data, frames as usize * block));
-                let _ = capture.ReleaseBuffer(frames);
-                if flags & 1 != 0 {
-                    samples.extend(std::iter::repeat(0.0).take(frames as usize));
-                } else {
-                    decode_mono(&owned, channels, bits, is_float, &mut samples);
+        WaitForSingleObject(event, 50);
+        loop {
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let (mut frames, mut flags) = (0u32, 0u32);
+            match capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
+                Ok(()) if frames > 0 && !data.is_null() => {
+                    owned.clear();
+                    owned.extend_from_slice(std::slice::from_raw_parts(data, frames as usize * block));
+                    let _ = capture.ReleaseBuffer(frames);
+                    got_audio = Instant::now();
+                    if flags & 1 != 0 {
+                        samples.extend(std::iter::repeat(0.0).take(frames as usize));
+                    } else {
+                        decode_mono(&owned, channels, bits, is_float, &mut samples);
+                    }
                 }
-            }
-            Ok(()) => {
-                let _ = capture.ReleaseBuffer(0);
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            Err(e) => {
-                let _ = client.Stop();
-                return Err(e);
+                Ok(()) => {
+                    let _ = capture.ReleaseBuffer(0);
+                    break;
+                }
+                Err(e) => {
+                    let _ = client.Stop();
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                    return Err(e);
+                }
             }
         }
         if last.elapsed() >= Duration::from_millis(16) {
@@ -783,14 +970,15 @@ unsafe fn vis_session() -> windows::core::Result<()> {
                 let (_, mags) = analyze_bands(&samples[..FFT_N], sample_rate);
                 samples.clear();
                 publish_vis(&mags, &mut smooth);
-            } else {
-                // Nothing playing: let the bars fall.
+            } else if got_audio.elapsed() > Duration::from_millis(200) {
+                // Process loopback sends nothing while the app is silent: let the bars fall.
                 publish_vis(&[0.0; SPEC_BINS], &mut smooth);
             }
         }
-    }
+    };
     let _ = client.Stop();
-    Ok(())
+    let _ = windows::Win32::Foundation::CloseHandle(event);
+    result
 }
 
 fn capture_thread() {
@@ -1317,4 +1505,117 @@ fn analyze_bands(samples: &[f32], sample_rate: u32) -> ([f32; 4], [f32; SPEC_BIN
         out[b] = (mag / (n as f32 * 0.25) * 6.0).clamp(0.0, 1.0);
     }
     (out, mags)
+}
+
+/// Peak loopback level on every active output device over ~0.7 s each, to
+/// see where audio actually plays: `cargo test probe_outputs -- --ignored --nocapture`.
+#[cfg(test)]
+mod probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn probe_outputs() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            crate::player::hub_set_media(crate::media::get_current_media());
+            println!("media session: {:?}", crate::media::get_current_media());
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let def = default_render_id(&en).unwrap_or_default();
+            println!("visualizer target: {:?} (default {def})", vis_target(&en));
+            {
+                use windows::core::Interface;
+                use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2};
+                let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+                for i in 0..col.GetCount().unwrap() {
+                    let d = col.Item(i).unwrap();
+                    let name = get_device_friendly_name(&d);
+                    let Ok(mgr) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                    let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+                    for j in 0..se.GetCount().unwrap_or(0) {
+                        let c = se.GetSession(j).unwrap();
+                        let c2: IAudioSessionControl2 = c.cast().unwrap();
+                        let pid = c2.GetProcessId().unwrap_or(0);
+                        println!("  session on {name}: pid {pid} {:?} state {:?}", crate::win_util::exe_name(pid).map(|p| p.rsplit('\\').next().unwrap_or("").to_string()), c.GetState().map(|s| s.0));
+                    }
+                }
+            }
+            for flow in [eRender, eCapture] {
+            println!("--- {} ---", if flow == eRender { "outputs (loopback)" } else { "recording devices" });
+            let col = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).unwrap();
+            for i in 0..col.GetCount().unwrap() {
+                let d = col.Item(i).unwrap();
+                let id = pwstr_to_string(d.GetId().unwrap().0).unwrap_or_default();
+                let name = get_device_friendly_name(&d);
+                let r = (|| -> windows::core::Result<(f32, u64, u64)> {
+                    let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+                    let mix = client.GetMixFormat()?;
+                    let fmt = *mix;
+                    let float = is_float_format(mix);
+                    let fl = if flow == eRender { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, fl, 1_000_000, 0, mix, None)?;
+                    let cap: IAudioCaptureClient = client.GetService()?;
+                    client.Start()?;
+                    let t = Instant::now();
+                    let (mut peak, mut packets, mut silent) = (0f32, 0u64, 0u64);
+                    let mut buf = Vec::new();
+                    while t.elapsed() < Duration::from_millis(700) {
+                        let mut data: *mut u8 = std::ptr::null_mut();
+                        let (mut frames, mut flags) = (0u32, 0u32);
+                        if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_ok() && frames > 0 && !data.is_null() {
+                            packets += 1;
+                            if flags & 1 != 0 { silent += 1; }
+                            let bytes = std::slice::from_raw_parts(data, frames as usize * fmt.nBlockAlign as usize).to_vec();
+                            let _ = cap.ReleaseBuffer(frames);
+                            buf.clear();
+                            decode_mono(&bytes, fmt.nChannels as usize, fmt.wBitsPerSample, float, &mut buf);
+                            peak = buf.iter().fold(peak, |m, v| m.max(v.abs()));
+                        } else {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    let _ = client.Stop();
+                    Ok((peak, packets, silent))
+                })();
+                println!("{} {name}: {r:?}", if id == def { "*" } else { " " });
+            }
+            }
+        }
+    }
+
+    /// `CHOCOLA_PROBE_PID=<pid> cargo test probe_process -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_process() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pid: u32 = std::env::var("CHOCOLA_PROBE_PID").unwrap().parse().unwrap();
+            let client = process_loopback_client(pid).unwrap();
+            let fmt = WAVEFORMATEX { wFormatTag: 3, nChannels: 2, nSamplesPerSec: 48_000, nAvgBytesPerSec: 384_000, nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+            use windows::Win32::Media::Audio::{AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK};
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 200_000, 0, &fmt, None).unwrap();
+            let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            client.SetEventHandle(ev).unwrap();
+            let cap: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            let t = Instant::now();
+            let (mut peak, mut frames_total) = (0f32, 0u64);
+            let mut buf = Vec::new();
+            while t.elapsed() < Duration::from_secs(3) {
+                windows::Win32::System::Threading::WaitForSingleObject(ev, 50);
+                loop {
+                    let mut data: *mut u8 = std::ptr::null_mut();
+                    let (mut frames, mut flags) = (0u32, 0u32);
+                    if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() || frames == 0 { let _ = cap.ReleaseBuffer(0); break; }
+                    frames_total += frames as u64;
+                    let bytes = std::slice::from_raw_parts(data, frames as usize * 8).to_vec();
+                    let _ = cap.ReleaseBuffer(frames);
+                    buf.clear();
+                    decode_mono(&bytes, 2, 32, true, &mut buf);
+                    peak = buf.iter().fold(peak, |m, v| m.max(v.abs()));
+                }
+            }
+            println!("process {pid}: frames {frames_total}, peak {peak}");
+        }
+    }
 }

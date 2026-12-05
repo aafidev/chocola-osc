@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Chocola"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ab_glyph",
  "axum",
@@ -32,6 +32,7 @@ dependencies = [
  "vrchatapi",
  "webbrowser 1.2.8",
  "windows 0.56.0",
+ "windows-core 0.56.0",
  "winres",
 ]
 
