@@ -59,6 +59,8 @@ Chocola sends these float parameters (0 to 1):
 
 Add them to your avatar and use them to drive your shader's material properties. If your shader reads AudioLink's `_AudioTexture`, the Unity scripts in [`unity/`](unity) build one from these bands so you don't have to edit the shader.
 
+If you use my Perplexity shader you don't have to set any of that up by hand. On the Shader Audio page, pick your avatar project once and press *Install in Unity*: Chocola downloads the newest shader package from [codeberg.org/notaayuri/PerplexityShader](https://codeberg.org/notaayuri/PerplexityShader), checks that it's properly signed (it refuses unsigned packages), and hands it to Unity so the import window opens. Unity doesn't even need to be running; Chocola starts it for you.
+
 ### Weather
 
 Paste your OpenWeatherMap key in Settings > Weather API. Your rough location is looked up from your IP once per session.

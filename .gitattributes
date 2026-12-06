@@ -1,2 +1,4 @@
 .githooks/* text eol=lf
 *.sh text eol=lf
+# Signed test fixtures must stay byte-exact.
+tests/fixtures/** -text

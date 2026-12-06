@@ -19,6 +19,7 @@ mod theme;
 mod style;
 mod assets;
 mod secrets;
+mod shader_package;
 mod utils {
     pub mod process;
 }

@@ -59,6 +59,7 @@ axum = "0.7.4"
 openvr = { git = "https://github.com/rust-openvr/rust-openvr", rev = "a1f2f72fa85e03f8872e3a916ae0bc8f2ecdc5fc" }
 openvr_sys = "2.1.4"
 ab_glyph = "0.2"
+minisign-verify = "0.3"
 
 [build-dependencies]
 winres = "0.1.12"

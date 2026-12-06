@@ -295,18 +295,89 @@ fn vrchat(ui: &mut egui::Ui) {
                 .color(t().text_dim),
         );
     }
+    ui.add_space(12.0);
+    install_shader(ui);
     ui.add_space(6.0);
     egui::CollapsingHeader::new(egui::RichText::new("Avatar setup").size(13.0).color(t().text_dim))
         .id_source("shader_setup")
         .show(ui, |ui| {
             for line in [
-                "1.  Unity → Tools → Aayuri → Chocola Audio Bridge → Install Connector, then upload.",
-                "2.  In AudioLink worlds the world's music takes over; everywhere else Chocola drives it.",
-                "3.  Sends ChocolaAmp, audioLink_amplitude/volume, Bass, LowMid, HighMid, Treble.",
+                "1.  Pick your avatar project with the button above, then press Install in Unity.",
+                "2.  Unity → Tools → Aayuri → Chocola Audio Bridge → Install Connector, then upload.",
+                "3.  In AudioLink worlds the world's music takes over; everywhere else Chocola drives it.",
+                "4.  Sends ChocolaAmp, audioLink_amplitude/volume, Bass, LowMid, HighMid, Treble.",
             ] {
                 ui.label(egui::RichText::new(line).size(12.5).color(t().text_dim));
             }
         });
+}
+
+/// Downloads the latest signed Perplexity shader + setup script and opens
+/// Unity's import window for it.
+fn install_shader(ui: &mut egui::Ui) {
+    use crate::shader_package::{self, Status};
+    let status = shader_package::status();
+    let busy = matches!(status, Status::Busy(_));
+    if busy {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+    ui.horizontal(|ui| {
+        let label = if busy { "Installing…" } else { "Install in Unity" };
+        let btn = egui::Button::new(egui::RichText::new(label).strong().color(t().chrome))
+            .fill(t().accent)
+            .rounding(8.0)
+            .min_size(egui::vec2(132.0, 30.0));
+        if ui
+            .add_enabled(!busy, btn)
+            .on_hover_text("Downloads the latest Perplexity shader and the Chocola Audio Bridge, checks they're signed, and opens Unity's import window.")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            shader_package::start();
+        }
+        ui.add_space(6.0);
+        // The project the shader gets installed into. Picked once, then
+        // remembered in %APPDATA%\Chocola\unity_project.txt.
+        let project = shader_package::project();
+        let pick_label = match &project {
+            Some(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "project".to_string()),
+            None => "Choose project…".to_string(),
+        };
+        let pick_tip = match &project {
+            Some(_) => "Change which Unity project the shader installs into.",
+            None => "Pick your avatar's Unity project; Chocola remembers it.",
+        };
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(egui::RichText::new(pick_label).size(12.5).color(t().chrome))
+                    .rounding(8.0),
+            )
+            .on_hover_text(pick_tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose your avatar project");
+            if let Some(parent) = project.as_ref().and_then(|p| p.parent()) {
+                dialog = dialog.set_directory(parent);
+            }
+            if let Some(path) = dialog.pick_folder() {
+                if let Err(e) = shader_package::set_project(&path) {
+                    shader_package::set_status(Status::Failed(e));
+                }
+            }
+        }
+        let (text, color) = match &status {
+            Status::Idle => ("Get the shader and setup script for your avatar project.".to_string(), t().text_dim),
+            Status::Busy(m) => (m.clone(), t().text_dim),
+            Status::Done(m) => (m.clone(), live()),
+            Status::Failed(m) => (m.clone(), bad()),
+        };
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(color)).wrap(true));
+    });
 }
 
 /// Presets, Auto Tune and the sliders behind them.
