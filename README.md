@@ -27,7 +27,21 @@ Chocola puts the usual VRChat side tools in one place: music in the chatbox, Dis
 
 ## Install
 
-Grab the `.msi` from the [latest release](https://github.com/aafidev/chocola-osc/releases/latest) and run it. Then turn on OSC in VRChat (Action Menu > Options > OSC > Enabled).
+**MSI.** Grab the `.msi` from the [latest release](https://github.com/aafidev/chocola-osc/releases/latest) and run it.
+
+**winget** (from a clone of this repo, or after downloading the `winget/` folder):
+
+```powershell
+.\winget\install.ps1
+```
+
+Same thing by hand:
+
+```powershell
+winget install --manifest .\winget\Aayuri.Chocola\0.4.9
+```
+
+Chocola isn't in the public winget catalog yet (`winget search chocola` won't find it). The manifests under `winget/` are what get submitted there later; until then you install from that folder. After installing, turn on OSC in VRChat (Action Menu > Options > OSC > Enabled).
 
 The installer is signed with my own certificate, not a paid one, so SmartScreen will probably say "Unknown publisher". Click *More info* and then *Run anyway*.
 
