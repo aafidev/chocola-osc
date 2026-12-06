@@ -1,6 +1,6 @@
 use rspotify::{
     prelude::*,
-    AuthCodeSpotify, Credentials, OAuth, scopes, Config,
+    AuthCodeSpotify, Credentials, OAuth, scopes, Config, Token,
     model::{
         FullTrack, Image, Offset, PlayContextId, PlayableItem, PlayableId, TrackId, PlaylistId, AlbumId,
         SearchType, SearchResult,
@@ -113,33 +113,42 @@ fn spotify_oauth() -> OAuth {
 }
 
 fn spotify_config() -> Config {
+    // rspotify's own cache writes the token as plaintext JSON; we persist it
+    // in the DPAPI store instead (see `load_saved_token` / `save_token`).
     Config {
-        token_cached: true,
+        token_cached: false,
         token_refreshing: false,
-        cache_path: crate::secrets::spotify_token_path(),
         ..Default::default()
     }
 }
 
+/// The saved token, if it still covers every scope we request.
+fn load_saved_token(oauth: &OAuth) -> Option<Token> {
+    let json = crate::secrets::get(crate::secrets::SPOTIFY_TOKEN)?;
+    let token: Token = serde_json::from_str(&json).ok()?;
+    oauth.scopes.is_subset(&token.scopes).then_some(token)
+}
+
+/// Persist the client's current token into the encrypted store.
+async fn save_token(spotify: &AuthCodeSpotify) {
+    let json = match spotify.get_token().lock().await {
+        Ok(guard) => guard.as_ref().and_then(|t| serde_json::to_string(t).ok()),
+        Err(_) => None,
+    };
+    if let Some(json) = json {
+        crate::secrets::set(crate::secrets::SPOTIFY_TOKEN, &json);
+    }
+}
+
 /// Internal async restore logic used by both `init_spotify` and the startup
-/// wrapper. Installs the cached token into the client (rspotify's
-/// `read_token_cache` validates but does NOT do this), refreshes if expired,
+/// wrapper. Installs the saved token into the client, refreshes if expired,
 /// and stores the client in `SPOTIFY`.
 async fn try_restore_spotify_from_cache_inner() -> Option<Arc<AuthCodeSpotify>> {
     let spotify = build_spotify_client()?;
+    let token = load_saved_token(spotify.get_oauth())?;
 
-    let token = match spotify.read_token_cache(true).await {
-        Ok(Some(t)) => t,
-        Ok(None) => return None,
-        Err(e) => {
-            eprintln!("[Spotify] Failed to read token cache: {e}");
-            return None;
-        }
-    };
-
-    // read_token_cache validates the token but does NOT install it into the
-    // client's internal mutex. Without this step every API call panics with
-    // "RSpotify not authenticated".
+    // Install the token into the client's internal mutex. Without this step
+    // every API call panics with "RSpotify not authenticated".
     *spotify.token.lock().await.ok()? = Some(token);
 
     if spotify
@@ -157,7 +166,7 @@ async fn try_restore_spotify_from_cache_inner() -> Option<Arc<AuthCodeSpotify>> 
     }
 
     // Make sure the refreshed token is persisted.
-    let _ = spotify.write_token_cache().await;
+    save_token(&spotify).await;
 
     SPOTIFY_AUTH_STATE.store(1, Ordering::SeqCst);
     let arc = Arc::new(spotify);
@@ -216,8 +225,10 @@ pub async fn init_spotify() -> Arc<AuthCodeSpotify> {
     let _ = webbrowser::open(&url);
 
     // Auto-capture the auth code: Spotify redirects the browser to
-    // http://127.0.0.1:8000/callback?code=… and a tiny local server grabs it.
-    let shutdown = start_callback_server().await;
+    // http://127.0.0.1:8000/callback?code=…&state=… and a tiny local server
+    // grabs it. Drop codes left over from an earlier, abandoned attempt.
+    while SPOTIFY_AUTH_CODE_SENDER_RECEIVER.1.try_recv().is_ok() {}
+    let shutdown = start_callback_server(spotify.get_oauth().state.clone()).await;
     let code = if shutdown.is_some() {
         SPOTIFY_AUTH_CODE_SENDER_RECEIVER
             .1
@@ -242,6 +253,7 @@ pub async fn init_spotify() -> Arc<AuthCodeSpotify> {
         SPOTIFY_AUTH_STATE.store(2, Ordering::SeqCst);
         return Arc::new(spotify);
     }
+    save_token(&spotify).await;
     SPOTIFY_AUTH_STATE.store(1, Ordering::SeqCst);
 
     let arc = Arc::new(spotify);
@@ -273,6 +285,7 @@ async fn ensure_spotify_token_valid(spotify: &AuthCodeSpotify) -> bool {
             eprintln!("[Spotify] Token refresh failed: {e}");
             return false;
         }
+        save_token(spotify).await;
     }
     true
 }
@@ -503,32 +516,9 @@ pub async fn seek(position_ms: u64) {
 // ── Token cache cleanup ───────────────────────────────────────────────────────
 
 pub fn delete_spotify_token_cache() {
-    use std::fs;
-    use std::path::PathBuf;
-    let _ = fs::remove_file(crate::secrets::spotify_token_path());
-    fn del_dir(dir: &PathBuf) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    del_dir(&path);
-                } else if path.file_name().map(|n| n == ".spotify_token_cache.json").unwrap_or(false) {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-    if let Ok(exe_dir) = std::env::current_exe()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "")))
-    {
-        del_dir(&exe_dir);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let f = cwd.join(".spotify_token_cache.json");
-        if f.exists() {
-            let _ = fs::remove_file(&f);
-        }
+    crate::secrets::remove(crate::secrets::SPOTIFY_TOKEN);
+    for path in crate::secrets::legacy_spotify_token_paths() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -547,10 +537,12 @@ lazy_static! {
 // ── Auth code auto-capture ────────────────────────────────────────────────────
 
 /// Starts a tiny local HTTP server on 127.0.0.1:8000 that catches Spotify's
-/// OAuth redirect and forwards the `code` query param to the auth channel.
+/// OAuth redirect and forwards the `code` query param to the auth channel —
+/// only when `state` matches the value we put in the authorize URL, so a web
+/// page or local process can't inject a code for someone else's account.
 /// Returns a shutdown handle, or `None` if the port could not be bound
 /// (in which case the caller falls back to manual code entry).
-async fn start_callback_server() -> Option<tokio::sync::oneshot::Sender<()>> {
+async fn start_callback_server(expected_state: String) -> Option<tokio::sync::oneshot::Sender<()>> {
     use axum::{extract::Query, routing::get, Router};
     use std::collections::HashMap;
 
@@ -570,11 +562,18 @@ async fn start_callback_server() -> Option<tokio::sync::oneshot::Sender<()>> {
         "/callback",
         get(move |Query(params): Query<HashMap<String, String>>| {
             let tx = tx.clone();
+            let expected_state = expected_state.clone();
             async move {
-                if let Some(code) = params.get("code") {
-                    let _ = tx.send(code.clone());
+                if params.get("state") != Some(&expected_state) {
+                    return "Sign-in request didn't match this Chocola session. Start Spotify sign-in again from Chocola.";
                 }
-                "Spotify authorization complete! You can close this tab and return to Chocola."
+                match params.get("code") {
+                    Some(code) => {
+                        let _ = tx.send(code.clone());
+                        "Spotify authorization complete! You can close this tab and return to Chocola."
+                    }
+                    None => "Spotify sign-in was cancelled or failed. You can close this tab.",
+                }
             }
         }),
     );

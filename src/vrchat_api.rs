@@ -52,7 +52,6 @@ fn load_auth_cookie(jar: &Arc<Jar>) -> bool {
 // ── Public data types ─────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[allow(dead_code)]
 pub struct VRChatFriend {
     #[serde(default)]
     pub id: String,
@@ -80,29 +79,18 @@ pub struct VRChatFriend {
     pub tags: Vec<String>,
     #[serde(default)]
     pub bio: String,
-    #[serde(rename = "lastPlatform", alias = "last_platform", default)]
-    pub last_platform: String,
-    /// "web" when the friend is only on the website.
-    #[serde(default)]
-    pub platform: String,
     #[serde(rename = "last_login", default)]
     pub last_login: String,
-    #[serde(rename = "last_activity", default)]
-    pub last_activity: String,
     /// Only meaningful in user search results.
     #[serde(rename = "isFriend", default)]
     pub is_friend: bool,
 }
 
-#[allow(dead_code)]
 impl VRChatFriend {
     /// In VRChat right now (in a world, private, or loading) — not just on the website.
     pub fn in_game(&self) -> bool {
         in_game_location(&self.location)
     }
-
-    pub fn location_display(&self) -> String { parse_location(&self.location) }
-    pub fn instance_type(&self) -> &'static str { instance_type_from_location(&self.location) }
 
     pub fn trust_rank(&self) -> &'static str { trust_rank_from_tags(&self.tags) }
 
@@ -128,8 +116,6 @@ impl VRChatFriend {
         format!("vrchat://launch?ref=vrchat.com&id={}", self.location)
     }
 
-    pub fn platform_display(&self) -> &'static str { platform_from_str(&self.last_platform) }
-
     pub fn cache_key(&self) -> String {
         if self.id.is_empty() { self.display_name.clone() } else { self.id.clone() }
     }
@@ -154,35 +140,19 @@ impl VRChatFriend {
 // ── Group reference (returned in representedGroup) ────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[allow(dead_code)]
 pub struct VRChatGroupRef {
     #[serde(default)]
-    pub id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(rename = "shortCode", default)]
-    pub short_code: String,
-    #[serde(default)]
-    pub discriminator: String,
-    #[serde(rename = "memberCount", default)]
-    pub member_count: u32,
-    #[serde(rename = "iconUrl", default)]
-    pub icon_url: String,
-    #[serde(default)]
-    pub privacy: String,
 }
 
 // ── Full user detail (fetched on demand) ──────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[allow(dead_code)]
 pub struct VRChatUserDetail {
     #[serde(default)]
     pub id: String,
     #[serde(rename = "displayName", default)]
     pub display_name: String,
-    #[serde(default)]
-    pub username: String,
     #[serde(default)]
     pub bio: String,
     #[serde(default)]
@@ -205,10 +175,6 @@ pub struct VRChatUserDetail {
     pub user_icon: String,
     #[serde(rename = "iconUrl", default)]
     pub icon_url: String,
-    #[serde(rename = "currentAvatarId", default)]
-    pub current_avatar_id: String,
-    #[serde(rename = "allowAvatarCopying", default)]
-    pub allow_avatar_copying: bool,
     #[serde(rename = "lastActivity", default)]
     pub last_activity: String,
     #[serde(rename = "date_joined", default)]
@@ -246,7 +212,6 @@ pub struct VRChatUserDetail {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[allow(dead_code)]
 pub struct VRChatBadge {
     #[serde(rename = "badgeId", default)]
     pub badge_id: String,
@@ -256,14 +221,10 @@ pub struct VRChatBadge {
     pub badge_description: String,
     #[serde(rename = "badgeImageUrl", default)]
     pub badge_image_url: String,
-    #[serde(default)]
-    pub showcased: bool,
 }
 
-#[allow(dead_code)]
 impl VRChatUserDetail {
     pub fn trust_rank(&self) -> &'static str { trust_rank_from_tags(&self.tags) }
-    pub fn location_display(&self) -> String { parse_location(&self.location) }
     pub fn instance_type(&self) -> &'static str { instance_type_from_location(&self.location) }
 
     pub fn can_join(&self) -> bool {
@@ -287,25 +248,6 @@ impl VRChatUserDetail {
     /// Best profile image URL (override → icon → avatar).
     pub fn profile_image_url(&self) -> &str {
         first_url(&[&self.profile_pic_override, &self.user_icon, &self.icon_url, &self.avatar_thumbnail_url, &self.avatar_image_url])
-    }
-
-    pub fn initial(&self) -> String {
-        self.display_name.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".to_string())
-    }
-
-    /// Parsed "YYYY-MM-DD" from date_joined
-    pub fn date_joined_display(&self) -> &str {
-        if self.date_joined.is_empty() { "—" } else { &self.date_joined }
-    }
-
-    /// Compact last-activity: strip the T and trailing milliseconds
-    pub fn last_activity_display(&self) -> String {
-        if self.last_activity.is_empty() {
-            return "—".to_string();
-        }
-        // "2024-01-15T12:34:56.000Z" → "2024-01-15  12:34"
-        let s = self.last_activity.replace('T', "  ");
-        s.splitn(2, '.').next().unwrap_or(&s).to_string()
     }
 
     /// Short labels for profile chips: VRC+, Early Adopter, 18+, languages.
@@ -1234,18 +1176,6 @@ pub fn instance_type_from_location(loc: &str) -> &'static str {
         "Public"
     } else {
         "Public"
-    }
-}
-
-pub fn parse_location(loc: &str) -> String {
-    match loc {
-        "" | "offline" => "Offline".to_string(),
-        "private"      => "Private world".to_string(),
-        "traveling"    => "Loading…".to_string(),
-        l if l.starts_with("wrld_") => {
-            format!("In a {} world", instance_type_from_location(l))
-        }
-        other => other.to_string(),
     }
 }
 

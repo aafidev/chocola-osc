@@ -2,11 +2,56 @@ use serde::Deserialize;
 use reqwest;
 
 
-#[derive(Deserialize)]
-struct IpApiResponse {
-    lat: f64,
-    lon: f64,
+type BoxErr = Box<dyn std::error::Error + Send>;
+
+fn err(msg: impl Into<String>) -> BoxErr {
+    Box::new(std::io::Error::new(std::io::ErrorKind::Other, msg.into()))
+}
+
+/// reqwest errors print their URL; strip it so a key in the query string
+/// can never reach the UI or the VR overlay.
+fn http_err(e: reqwest::Error) -> BoxErr {
+    Box::new(e.without_url())
+}
+
+#[derive(Clone, Deserialize)]
+struct Location {
+    latitude: f64,
+    longitude: f64,
+    #[serde(default)]
     city: String,
+}
+
+#[derive(Deserialize)]
+struct IpWhoResponse {
+    success: bool,
+    #[serde(default)]
+    message: String,
+    #[serde(flatten)]
+    location: Option<Location>,
+}
+
+/// IP geolocation over HTTPS, looked up once per run (the IP-derived location
+/// does not change while the app is open) and retried until it succeeds.
+async fn current_location() -> Result<Location, BoxErr> {
+    static CACHED: std::sync::OnceLock<Location> = std::sync::OnceLock::new();
+    if let Some(loc) = CACHED.get() {
+        return Ok(loc.clone());
+    }
+    let resp: IpWhoResponse = reqwest::get("https://ipwho.is/")
+        .await
+        .map_err(http_err)?
+        .json()
+        .await
+        .map_err(http_err)?;
+    match resp.location {
+        Some(loc) if resp.success => Ok(CACHED.get_or_init(|| loc).clone()),
+        _ => {
+            let msg = if resp.message.is_empty() { "Unknown error" } else { &resp.message };
+            println!("[ERROR] IP location lookup failed: {}", msg);
+            Err(err(format!("IP location error: {}", msg)))
+        }
+    }
 }
 
 pub struct WeatherResult {
@@ -16,46 +61,31 @@ pub struct WeatherResult {
 }
 
 
-pub async fn get_weather_for_current_location(api_key_input: Option<String>) -> Result<WeatherResult, Box<dyn std::error::Error + Send>> {
+pub async fn get_weather_for_current_location(api_key_input: Option<String>) -> Result<WeatherResult, BoxErr> {
     // Step 1: Get location from IP
-    let raw_resp = reqwest::get("http://ip-api.com/json").await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
-    let text = raw_resp.text().await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
-    if json["status"] != "success" {
-        let msg = json["message"].as_str().unwrap_or("Unknown error");
-        println!("[ERROR] IP API returned error: {}", msg);
-        return Err(Box::new(std::io::Error::new(std::io::ErrorKind::Other, format!("IP API error: {}", msg))) as Box<dyn std::error::Error + Send>);
-    }
-    let resp = IpApiResponse {
-        lat: json["lat"].as_f64().ok_or_else(|| Box::new(std::io::Error::new(std::io::ErrorKind::Other, "Missing lat")) as Box<dyn std::error::Error + Send>)?,
-        lon: json["lon"].as_f64().ok_or_else(|| Box::new(std::io::Error::new(std::io::ErrorKind::Other, "Missing lon")) as Box<dyn std::error::Error + Send>)?,
-        city: json["city"].as_str().unwrap_or("").to_string(),
-    };
+    let resp = current_location().await?;
     let api_key = match api_key_input {
         Some(ref key) if !key.trim().is_empty() => key.trim().to_string(),
         _ => match crate::secrets::get(crate::secrets::WEATHER_API_KEY) {
             Some(key) => key,
             None => {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "No API key found. Open Settings → Weather API and paste your OpenWeatherMap key.",
-                )) as Box<dyn std::error::Error + Send>);
+                return Err(err("No API key found. Open Settings → Weather API and paste your OpenWeatherMap key."));
             }
         },
     };
     // Step 2: Fetch weather using OpenWeatherMap REST API
     let url = format!(
         "https://api.openweathermap.org/data/2.5/weather?lat={}&lon={}&appid={}&units=metric",
-        resp.lat, resp.lon, api_key
+        resp.latitude, resp.longitude, api_key
     );
-    let weather_resp = reqwest::get(&url).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
+    let weather_resp = reqwest::get(&url).await.map_err(http_err)?;
     let status = weather_resp.status();
-    let text = weather_resp.text().await.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
+    let text = weather_resp.text().await.map_err(http_err)?;
     if !status.is_success() {
         println!("[ERROR] Weather API request failed with status: {}", status);
-        return Err(Box::new(std::io::Error::new(std::io::ErrorKind::Other, format!("Weather API error: {}\n{}", status, text))) as Box<dyn std::error::Error + Send>);
+        return Err(err(format!("Weather API error: {}\n{}", status, text)));
     }
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| Box::new(e) as BoxErr)?;
     let temp = json["main"]["temp"].as_f64();
     let weather = json["weather"][0]["description"].as_str().unwrap_or("");
     let city = json["name"].as_str().unwrap_or(&resp.city);

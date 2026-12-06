@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Blocks commits that add secret files or obvious credentials.
+# Enabled per clone with: git config core.hooksPath .githooks
+set -euo pipefail
+
+blocked='(^|/)(\.env|\.vrchat_auth|\.weather_api_key|\.discord_app_id|\.spotify_api_key|\.spotify_token_cache\.json|spotify_api_key\.json|spotify_token\.json|cookies\.txt|secrets\.dpapi.*)$'
+files=$(git diff --cached --name-only --diff-filter=ACMR)
+if bad=$(printf '%s\n' "$files" | grep -E "$blocked"); then
+  echo "pre-commit: refusing to commit secret file(s):" >&2
+  printf '  %s\n' $bad >&2
+  exit 1
+fi
+
+# Token-shaped strings in added lines (VRChat auth cookie, refresh/access tokens, client secrets).
+pattern='authcookie_[0-9a-f-]{20,}|"(refresh_token|access_token)"[[:space:]]*:[[:space:]]*"[^"]{20,}"|(CLIENT_SECRET|API_KEY)[[:space:]]*=[[:space:]]*[A-Za-z0-9]{16,}'
+if git diff --cached -U0 --diff-filter=ACMR | grep -E '^\+' | grep -qE "$pattern"; then
+  echo "pre-commit: staged changes look like they contain a credential; commit blocked." >&2
+  echo "  (git diff --cached to review; bypass only if certain: git commit --no-verify)" >&2
+  exit 1
+fi

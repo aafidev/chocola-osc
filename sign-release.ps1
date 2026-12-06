@@ -2,12 +2,14 @@
 #
 # Prefers a CA-issued code signing cert in CurrentUser\My (e.g. Certum
 # SimplySign: start SimplySign Desktop and log in first so the cert shows up).
-# Falls back to a local self-signed "CN=Aayuri" cert, which only verifies on
-# THIS machine (it is added to CurrentUser\TrustedPublisher + Root here);
-# other PCs still see "Unknown publisher".
+# Without a CA cert the script FAILS, unless -AllowSelfSigned is passed: then
+# it uses a local self-signed "CN=Aayuri" cert (non-exportable key) that only
+# verifies on THIS machine (it is added to CurrentUser\TrustedPublisher + Root
+# here); other PCs still see "Unknown publisher". Never ship such a build.
 param(
     [Parameter(Mandatory = $true)]
-    [string[]]$Path
+    [string[]]$Path,
+    [switch]$AllowSelfSigned
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,8 +29,10 @@ $cert = $valid | Where-Object { $_.Issuer -ne $_.Subject } |
 
 if ($cert) {
     Write-Host "Signing with CA cert: $($cert.Subject) (issuer $($cert.Issuer))"
+} elseif (-not $AllowSelfSigned) {
+    throw "No CA-issued code signing cert found. Log in to SimplySign, or pass -AllowSelfSigned for a local-only test build."
 } else {
-    Write-Warning "No CA-issued code signing cert found; using self-signed $subject (trusted on this PC only)."
+    Write-Warning "LOCAL BUILD: using self-signed $subject (trusted on this PC only). Do not distribute this build."
     $cert = $valid | Where-Object { $_.Subject -eq $subject } | Select-Object -First 1
     if (-not $cert) {
         $cert = New-SelfSignedCertificate `
@@ -38,6 +42,7 @@ if ($cert) {
             -KeyAlgorithm RSA `
             -KeyLength 2048 `
             -HashAlgorithm SHA256 `
+            -KeyExportPolicy NonExportable `
             -CertStoreLocation Cert:\CurrentUser\My `
             -NotAfter (Get-Date).AddYears(3)
         Write-Host "Created self-signed code signing cert $($cert.Thumbprint)"

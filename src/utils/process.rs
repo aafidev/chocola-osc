@@ -1,10 +1,10 @@
 // src/utils/process.rs
 use windows::{
     Win32::{
-        Foundation::{BOOL, HWND, LPARAM},
+        Foundation::{CloseHandle, BOOL, HWND, LPARAM},
         System::{
-            ProcessStatus::K32GetModuleBaseNameA,
-            Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
+            ProcessStatus::K32GetProcessImageFileNameA,
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
     },
@@ -25,13 +25,15 @@ pub fn get_running_apps() -> Vec<String> {
             return true.into();
         }
 
-        let h_process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
-        if let Ok(process) = h_process {
-            let mut name_buf = [0u8; 260];
-            if K32GetModuleBaseNameA(process, None, &mut name_buf) > 0 {
-                let name = String::from_utf8_lossy(&name_buf)
-                    .trim_end_matches(char::from(0))
-                    .to_string();
+        // Least privilege: the image path needs only limited query rights,
+        // not read access to the other process's memory.
+        if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut path_buf = [0u8; 1024];
+            let len = K32GetProcessImageFileNameA(process, &mut path_buf) as usize;
+            let _ = CloseHandle(process);
+            if len > 0 {
+                let path = String::from_utf8_lossy(&path_buf[..len]);
+                let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
                 if !app_list.contains(&name) {
                     app_list.push(name);
                 }

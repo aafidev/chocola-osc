@@ -13,13 +13,16 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
 /// Timeout for a single frame read (ms).
 const READ_TIMEOUT_MS: u32 = 2000;
+/// Discord's replies are small JSON documents; anything larger is a bogus
+/// (or hostile) pipe server, so don't allocate what the header claims.
+const MAX_FRAME_LEN: usize = 64 * 1024;
 
 pub struct DiscordIpc {
     handle: Option<HANDLE>,
@@ -50,7 +53,8 @@ impl DiscordIpc {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    // Don't let whoever owns the pipe impersonate us.
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     None,
                 )
             };
@@ -114,6 +118,10 @@ impl DiscordIpc {
         let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
         if len == 0 {
             return Some(serde_json::Value::Null);
+        }
+        if len > MAX_FRAME_LEN {
+            eprintln!("[DiscordRPC] Ignoring oversized frame ({len} bytes); reconnecting");
+            return None;
         }
         let mut body = vec![0u8; len];
         if !read_exact(h, &mut body) {
@@ -186,7 +194,6 @@ impl DiscordIpc {
     }
 
     /// Clear the activity (empty args).
-    #[allow(dead_code)]
     pub fn clear_activity(&mut self) -> bool {
         if !self.connect() {
             return false;

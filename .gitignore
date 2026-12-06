@@ -1,6 +1,7 @@
 # Build
 /target
 /target2
+/target3
 output/
 
 # Secrets & session data
@@ -10,6 +11,8 @@ output/
 .weather_api_key
 spotify_api_key.json
 .env
+.discord_app_id
+cookies.txt
 
 # ML models (downloaded at runtime / fetched for dev)
 models/

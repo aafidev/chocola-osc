@@ -160,7 +160,7 @@ impl Mover {
             }
             &*(ptr as *const sys::VR_IVRChaperoneSetup_FnTable)
         };
-        let mut mover = Mover { table, origin: None, applied: 0 };
+        let mover = Mover { table, origin: None, applied: 0 };
         TARGET_MM.store(0, Ordering::Relaxed);
         APPLIED_MM.store(0, Ordering::Relaxed);
 

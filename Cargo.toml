@@ -49,16 +49,14 @@ once_cell = "1.19.0"
 ctrlc = "3.4.2"
 open = "5.0.0"
 rfd = "0.14.0"
-vrchatapi = "1.19.4"
 serde = { version = "1.0.197", features = ["derive"] }
 reqwest = { version = "0.12.3", features = ["blocking", "json", "cookies"] }
-sha2 = "0.10.8"
 serde_json = "1.0.116"
 image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
 lazy_static = "1.4.0"
 crossbeam-channel = "0.5.11"
 axum = "0.7.4"
-openvr = { git = "https://github.com/rust-openvr/rust-openvr" }
+openvr = { git = "https://github.com/rust-openvr/rust-openvr", rev = "a1f2f72fa85e03f8872e3a916ae0bc8f2ecdc5fc" }
 openvr_sys = "2.1.4"
 ab_glyph = "0.2"
 

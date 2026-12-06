@@ -14,7 +14,7 @@ use crate::rspotify::delete_spotify_token_cache;
 use crate::rspotify::SPOTIFY_AUTH_CODE_SENDER_RECEIVER;
 use crate::rspotify::SPOTIFY_AUTH_NEEDED_SENDER_RECEIVER;
 use crate::theme::{Theme, ThemeId};
-use crate::ytdl::{download_youtube_audio, search_youtube};
+use crate::ytdl::download_youtube_audio;
 use open;
 use rfd::FileDialog;
 use std::path::PathBuf;
@@ -216,8 +216,6 @@ pub struct AppMonitor {
     app_list_sender: Sender<()>,
     app_list_receiver: Receiver<Vec<String>>,
 
-    rpc_update_sender: Sender<RpcUpdate>,
-
     uptime_receiver: Receiver<u64>,
     uptime_seconds: u64,
 
@@ -265,8 +263,6 @@ pub struct AppMonitor {
     fonts_loaded: bool,
     theme_id: ThemeId,
     chocola_avatar: Option<egui::TextureHandle>,
-    /// Lines from the log file containing world markers, populated on demand.
-    vrchat_log_sample: Vec<String>,
 
     // VRChat world + instance (parsed from log)
     pub vrchat_world: String,
@@ -390,8 +386,8 @@ fn section_heading(text: &str) -> egui::RichText {
     egui::RichText::new(text).size(26.0).strong().color(t().text)
 }
 
-/// Per-widget animation state for the toggle switch (egui 0.27 has no
-/// per-Response animation value — keep an eased f32 per widget id).
+// Per-widget animation state for the toggle switch (egui 0.27 has no
+// per-Response animation value — keep an eased f32 per widget id).
 thread_local! {
     static SWITCH_ANIM: std::cell::RefCell<std::collections::HashMap<egui::Id, f32>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -710,8 +706,6 @@ impl Default for AppMonitor {
             app_list_sender: tx_request,
             app_list_receiver: rx_apps,
 
-            rpc_update_sender: tx_rpc_update.clone(),
-
             uptime_receiver: rx_uptime,
             uptime_seconds: 0,
 
@@ -768,7 +762,6 @@ impl Default for AppMonitor {
             fonts_loaded: false,
             theme_id: ThemeId::load_saved(),
             chocola_avatar: None,
-            vrchat_log_sample: Vec::new(),
 
             vrchat_world: String::from("Not in world"),
             vrchat_instance_id: String::new(),
@@ -1481,34 +1474,13 @@ impl eframe::App for AppMonitor {
                                     let url = self.youtube_url.clone();
                                     let ytdl_status_sender =
                                         self.ytdl_status_sender.as_ref().unwrap().clone();
-                                    let title_result = std::process::Command::new("yt-dlp")
-                                        .arg("--get-title")
-                                        .arg(&url)
-                                        .output();
-                                    let title = title_result.as_ref().ok().and_then(|output| {
-                                        if output.status.success() {
-                                            let mut t = String::from_utf8_lossy(&output.stdout)
-                                                .trim()
-                                                .to_string();
-                                            let forbidden =
-                                                ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
-                                            t = t
-                                                .chars()
-                                                .map(|c| {
-                                                    if forbidden.contains(&c) { '_' } else { c }
-                                                })
-                                                .collect();
-                                            Some(t)
-                                        } else {
+                                    let title = match crate::ytdl::get_title(&url) {
+                                        Ok(t) => Some(t),
+                                        Err(e) => {
+                                            let _ = ytdl_status_sender.send(e);
                                             None
                                         }
-                                    });
-                                    if title.is_none() {
-                                        let msg =
-                                            "Failed to retrieve YouTube title.".to_string();
-                                        let _ = ytdl_status_sender.send(msg.clone());
-                                        send_message_to_chat(&msg);
-                                    }
+                                    };
                                     let title =
                                         title.unwrap_or_else(|| "yt_audio".to_string());
                                     let default_name = format!("{}.mp3", title);
@@ -1528,8 +1500,7 @@ impl eframe::App for AppMonitor {
                                                 Ok(f) => format!("Download complete: {f}"),
                                                 Err(e) => format!("Download failed: {e}"),
                                             };
-                                            let _ = ytdl_status_sender.send(msg.clone());
-                                            send_message_to_chat(&msg);
+                                            let _ = ytdl_status_sender.send(msg);
                                         });
                                     } else {
                                         let msg =
@@ -1650,8 +1621,7 @@ impl eframe::App for AppMonitor {
                                                             format!("Download failed: {e}")
                                                         }
                                                     };
-                                                    let _ = sender.send(msg.clone());
-                                                    send_message_to_chat(&msg);
+                                                    let _ = sender.send(msg);
                                                 });
                                             }
                                             if ui
@@ -1807,23 +1777,6 @@ fn trust_rank_color(rank: &str) -> egui::Color32 {
         "New User"     => egui::Color32::from_rgb(100, 200, 100),
         _              => t().text_muted,
     }
-}
-
-#[allow(dead_code)]
-fn detail_row(ui: &mut egui::Ui, label: &str, value: impl AsRef<str>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(label)
-                .size(12.0)
-                .color(t().text_dim),
-        );
-        ui.label(
-            egui::RichText::new(value.as_ref())
-                .size(13.0)
-                .color(t().text),
-        );
-    });
-    ui.add_space(2.0);
 }
 
 // ── Chatbox page ──────────────────────────────────────────────────────────────

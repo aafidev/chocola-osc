@@ -26,7 +26,6 @@ mod utils {
 mod loopback;
 
 use eframe::egui;
-use dotenv;
 use ctrlc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,6 +37,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Developer convenience only: release builds never read a `.env` from the
+    // working directory (keys live in the encrypted store).
+    #[cfg(debug_assertions)]
     dotenv::dotenv().ok();
 
     // Setup Ctrl+C handler
