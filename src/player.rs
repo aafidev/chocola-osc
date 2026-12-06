@@ -103,6 +103,7 @@ media_at: Instant,
         } else {
             m.duration_secs
         };
+        let link_ok = link_is_trustworthy(&app, &m.album);
         NowPlaying {
             track: crate::chatbox::Track {
                 title: m.title.clone(),
@@ -124,12 +125,40 @@ media_at: Instant,
                 (None, None) => None,
             },
             art_url: found.as_ref().and_then(|f| f.art_url.clone()),
-            link: found.as_ref().and_then(|f| f.page_url.clone().map(|u| (f.service.to_string(), u))),
+            link: found
+                .as_ref()
+                .filter(|_| link_ok)
+                .and_then(|f| f.page_url.clone().map(|u| (f.service.to_string(), u))),
         }
     });
     pick(spotify, session)
 }
 
+
+/// The looked-up link is a search guess, not where the song is playing. It's
+/// only worth showing for a video site in a browser (YouTube/SoundCloud tabs
+/// report no album). Music apps — Spotify desktop, Spotify's web player and
+/// other streaming sites report an album — would get a link to some other
+/// service's copy, e.g. "Open on SoundCloud" while Spotify plays.
+fn link_is_trustworthy(app: &str, album: &str) -> bool {
+    crate::track_info::is_browser(app) && album.trim().is_empty()
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::link_is_trustworthy;
+
+    #[test]
+    fn music_apps_never_get_a_guessed_link() {
+        assert!(!link_is_trustworthy("Spotify", ""));
+        assert!(!link_is_trustworthy("Spotify", "Some Album"));
+        assert!(!link_is_trustworthy("TIDAL", ""));
+        // Spotify's web player in a browser reports the album.
+        assert!(!link_is_trustworthy("Chrome", "Some Album"));
+        // A YouTube/SoundCloud tab does not.
+        assert!(link_is_trustworthy("Chrome", ""));
+    }
+}
 
 // ── Hub: latest polls, readable without the UI ────────────────────────────
 //

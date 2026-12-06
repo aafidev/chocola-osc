@@ -362,7 +362,7 @@ pub struct YouTubeVideo {
 enum JobState {
     Resolving,
     Downloading,
-    Done(String),
+    Done(std::path::PathBuf),
     Failed(String),
 }
 
@@ -598,6 +598,71 @@ fn overline(text: impl Into<String>) -> egui::RichText {
 }
 
 const FAILED: egui::Color32 = egui::Color32::from_rgb(226, 109, 90);
+
+/// One download: site + title, then a thin progress bar with speed/ETA, or
+/// the result (saved file with "Show in folder", or the error).
+fn download_row(ui: &mut egui::Ui, job: &DownloadJob, now: f64) {
+    ui.horizontal(|ui| {
+        if !job.platform.is_empty() {
+            platform_pill(ui, &job.platform);
+        }
+        let title = if job.title.is_empty() { "Fetching title…" } else { job.title.as_str() };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let JobState::Done(path) = &job.state {
+                if ui.small_button("\u{F0770}  Show in folder").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    show_in_folder(path);
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(title).size(13.5).strong().color(t().text)).truncate(true));
+            });
+        });
+    });
+    ui.add_space(4.0);
+    let (icon, text, color) = match &job.state {
+        JobState::Resolving => {
+            let spinner = crate::console::SPINNER[(now * 12.0) as usize % crate::console::SPINNER.len()];
+            (spinner.to_string(), "Starting…".to_string(), t().text_muted)
+        }
+        JobState::Downloading => {
+            let mut parts = vec![format!("{}%", job.percent as i32)];
+            if !job.speed.is_empty() {
+                parts.push(job.speed.clone());
+            }
+            if !job.eta.is_empty() && job.eta != "--" {
+                parts.push(format!("{} left", job.eta));
+            }
+            (String::new(), parts.join("  ·  "), t().text_muted)
+        }
+        JobState::Done(path) => (
+            "\u{F05E0}".into(),
+            format!("Saved as {}", path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
+            t().accent,
+        ),
+        JobState::Failed(reason) => ("\u{F0028}".into(), reason.clone(), FAILED),
+    };
+    if matches!(job.state, JobState::Downloading | JobState::Resolving) {
+        let frac = if matches!(job.state, JobState::Downloading) { (job.percent / 100.0).clamp(0.0, 1.0) } else { 0.0 };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, t().border);
+        let mut fill = rect;
+        fill.set_width(rect.width() * frac);
+        ui.painter().rect_filled(fill, 2.0, t().accent);
+        ui.add_space(2.0);
+    }
+    ui.horizontal(|ui| {
+        if !icon.is_empty() {
+            ui.label(egui::RichText::new(icon).size(13.0).color(color));
+        }
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap(true));
+    });
+}
+
+/// Opens File Explorer with the file selected.
+fn show_in_folder(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+}
 
 /// Small colored site tag, e.g. " YouTube ".
 fn platform_pill(ui: &mut egui::Ui, name: &str) {
@@ -1109,8 +1174,8 @@ impl eframe::App for AppMonitor {
                         job.speed = speed;
                         job.eta = eta;
                     }
-                    crate::ytdl::Event::Done { filename } => {
-                        job.state = JobState::Done(filename);
+                    crate::ytdl::Event::Done { path } => {
+                        job.state = JobState::Done(path);
                         job.finished_at = Some(Instant::now());
                     }
                     crate::ytdl::Event::Failed { reason } => {
@@ -1522,42 +1587,30 @@ impl eframe::App for AppMonitor {
                         ));
                         ui.add_space(10.0);
 
-                        ui.horizontal(|ui| {
-                            let mut announce = self.dl_settings.announce_chatbox;
-                            if switch(ui, &mut announce, "Announce in VRChat chatbox").on_hover_text(
-                                "Shows the download and its progress in your VRChat chatbox.",
-                            ).changed() {
-                                self.dl_settings.announce_chatbox = announce;
-                                self.dl_settings.save();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(label_dim("Save to"));
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.dl_settings.output_dir)
-                                    .desired_width(240.0),
-                            );
-                            if resp.lost_focus() {
-                                self.dl_settings.save();
-                            }
-                        });
-                        ui.add_space(10.0);
+                        self.download_folder_card(ui);
+                        ui.add_space(12.0);
 
                         card_frame().show(ui, |ui| {
                             ui.label(overline("PASTE A LINK"));
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                ui.add(
+                                let url = self.youtube_url.trim().to_string();
+                                let pill_w = if url.is_empty() { 0.0 } else { 90.0 };
+                                let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.youtube_url)
                                         .hint_text("https://youtube.com/watch?v=…  ·  https://soundcloud.com/…")
-                                        .desired_width(ui.available_width() - 150.0),
+                                        .desired_width(ui.available_width() - 130.0 - pill_w),
                                 );
-                                if !self.youtube_url.trim().is_empty() {
-                                    platform_pill(ui, crate::ytdl::platform(&self.youtube_url));
+                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if !url.is_empty() {
+                                    platform_pill(ui, crate::ytdl::platform(&url));
                                 }
-                                if ui.button("  Download Audio").clicked() {
-                                    let url = self.youtube_url.trim().to_string();
-                                    self.spawn_download(url, None);
+                                let go = ui
+                                    .add_enabled(!url.is_empty(), egui::Button::new("\u{F01DA}  Download"))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked();
+                                if (go || enter) && !url.is_empty() && self.spawn_download(url, None) {
+                                    self.youtube_url.clear();
                                 }
                             });
                         });
@@ -1565,57 +1618,22 @@ impl eframe::App for AppMonitor {
                         ui.add_space(12.0);
 
                         card_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.label(overline("DOWNLOADS"));
                             ui.add_space(6.0);
                             if self.download_jobs.is_empty() {
                                 ui.label(label_dim("Nothing downloading yet — paste a link or search below."));
                             }
-                            for job in &self.download_jobs {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    let now = ui.input(|i| i.time);
-                                    let spinner = crate::console::SPINNER
-                                        [(now * 12.0) as usize % crate::console::SPINNER.len()];
-                                    match &job.state {
-                                        JobState::Resolving => {
-                                            ui.label(egui::RichText::new(spinner).color(t().accent));
-                                            ui.label(label_dim("resolving…"));
-                                        }
-                                        JobState::Downloading => {
-                                            ui.add(
-                                                egui::ProgressBar::new((job.percent / 100.0).clamp(0.0, 1.0))
-                                                    .desired_width(ui.available_width() - 160.0)
-                                                    .text(format!(
-                                                        "{}% · {} · ETA {}",
-                                                        job.percent as i32, job.speed, job.eta
-                                                    )),
-                                            );
-                                        }
-                                        JobState::Done(file) => {
-                                            ui.label(egui::RichText::new("✓").color(t().accent));
-                                            ui.label(
-                                                egui::RichText::new(format!("Saved {}", file))
-                                                    .size(13.0)
-                                                    .color(t().text_dim)
-                                                    .strong(),
-                                            );
-                                        }
-                                        JobState::Failed(reason) => {
-                                            ui.label(egui::RichText::new("✗").color(FAILED));
-                                            ui.label(
-                                                egui::RichText::new(reason.clone())
-                                                    .size(13.0)
-                                                    .color(FAILED),
-                                            );
-                                        }
-                                    }
-                                    if !job.platform.is_empty() {
-                                        platform_pill(ui, &job.platform);
-                                    }
-                                });
+                            let now = ui.input(|i| i.time);
+                            for (i, job) in self.download_jobs.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                }
+                                ui.add_space(4.0);
+                                download_row(ui, job, now);
                             }
                         });
-
                         ui.add_space(12.0);
 
                         card_frame().show(ui, |ui| {
@@ -1700,7 +1718,7 @@ impl eframe::App for AppMonitor {
                                             }
                                             if ui
                                                 .small_button("⬇")
-                                                .on_hover_text("Download to the folder above")
+                                                .on_hover_text("Download to your download folder")
                                                 .clicked()
                                             {
                                                 self.spawn_download(
@@ -1773,9 +1791,85 @@ impl AppMonitor {
         let _ = BOOT.get_or_init(|| crate::console::done());
     }
 
+    /// Asks where downloads go (native folder picker). Returns whether a
+    /// folder was chosen.
+    fn pick_download_folder(&mut self) -> bool {
+        let mut dialog = rfd::FileDialog::new().set_title("Where should Chocola save downloads?");
+        let start = self.dl_settings.folder().filter(|p| p.is_dir()).or_else(|| {
+            std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Music")).filter(|p| p.is_dir())
+        });
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else { return false };
+        self.dl_settings.output_dir = dir.display().to_string();
+        self.dl_settings.save();
+        true
+    }
+
+    /// Where downloads go: the chosen folder with Change / Open, or a prompt
+    /// to choose one. Plus the chatbox toggle.
+    fn download_folder_card(&mut self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(overline("SAVE TO"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let folder = self.dl_settings.folder();
+                ui.label(egui::RichText::new("\u{F024B}").size(18.0).color(if folder.is_some() { t().accent } else { t().text_muted }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(dir) = &folder {
+                        if ui.button("Change…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.pick_download_folder();
+                        }
+                        if ui
+                            .add_enabled(dir.is_dir(), egui::Button::new("\u{F0770}  Open"))
+                            .on_hover_text("Open in File Explorer")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            let _ = open::that(dir);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(dir.display().to_string()).size(13.5).color(t().text))
+                                    .truncate(true),
+                            )
+                            .on_hover_text(dir.display().to_string());
+                        });
+                    } else {
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new("Choose folder…").color(t().chrome)).fill(t().accent))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.pick_download_folder();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(label_dim("No folder chosen — you'll be asked on your first download."));
+                        });
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            let mut announce = self.dl_settings.announce_chatbox;
+            if switch(ui, &mut announce, "Show progress in VRChat chatbox")
+                .on_hover_text("Posts the song and a progress bar to your chatbox while it downloads.")
+                .changed()
+            {
+                self.dl_settings.announce_chatbox = announce;
+                self.dl_settings.save();
+            }
+        });
+    }
+
     /// Kicks off one download. The UI shows it as a live card; progress and
-    /// the optional VRChat chatbox notes come from the worker thread.
-    fn spawn_download(&mut self, url: String, title: Option<String>) {
+    /// the optional VRChat chatbox notes come from the worker thread. Asks
+    /// for a folder first if none is set; returns false if that was cancelled.
+    fn spawn_download(&mut self, url: String, title: Option<String>) -> bool {
+        if self.dl_settings.folder().is_none() && !self.pick_download_folder() {
+            return false;
+        }
         let (tx, rx) = std::sync::mpsc::channel::<crate::ytdl::Event>();
         let settings = self.dl_settings.clone();
         let job_title = title.clone().unwrap_or_default();
@@ -1795,6 +1889,7 @@ impl AppMonitor {
             finished_at: None,
             receiver: Some(rx),
         });
+        true
     }
 
     fn now_playing(&self) -> Option<crate::player::NowPlaying> {
@@ -3303,26 +3398,30 @@ impl AppMonitor {
                                 .strong()
                                 .color(if tr.playing { t().accent } else { t().text_muted }),
                         );
+                        // One right-to-left run for both: two separate runs
+                        // each start at the right edge and draw over each other.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
                             let label = if self.mini_is_open() { "\u{F05AD}  Close mini player" } else { "\u{F03CC}  Mini player" };
                             if ui.small_button(label).on_hover_text("A small always-on-top player you can drag anywhere").clicked() {
                                 let open = !self.mini_is_open();
                                 self.set_mini(open);
                             }
-                        });
-                        if let Some((service, url)) = &n.link {
-                            if service != &n.app {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add(egui::Label::new(egui::RichText::new(format!("Open on {service}  \u{F03CC}")).size(11.5).color(t().text_muted)).sense(egui::Sense::click()))
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                                    }
-                                });
+                            if let Some((service, url)) = n.link.as_ref().filter(|(s, _)| s != &n.app) {
+                                if ui
+                                    .add(
+                                        egui::Label::new(egui::RichText::new(format!("Open on {service}")).size(11.5).color(t().text_muted))
+                                            .truncate(true)
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(url.as_str())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                }
                             }
-                        }
+                        });
                     });
                     ui.add_space(2.0);
                     ui.add(egui::Label::new(egui::RichText::new(&tr.title).size(24.0).strong().color(t().text)).truncate(true));

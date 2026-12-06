@@ -21,7 +21,8 @@ pub enum Event {
     /// Title resolved; yt-dlp is starting.
     Starting { title: String },
     Progress { percent: f32, speed: String, eta: String },
-    Done { filename: String },
+    /// Full path of the saved file.
+    Done { path: PathBuf },
     /// `reason` is shown in the app only, never in VRChat.
     Failed { reason: String },
 }
@@ -37,11 +38,19 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { output_dir: "output".into(), announce_chatbox: true }
+        Settings { output_dir: String::new(), announce_chatbox: true }
     }
 }
 
 impl Settings {
+    /// The folder the user picked. `None` until they've picked one — older
+    /// builds stored a relative "output", which lands in whatever the working
+    /// directory is (Program Files after install), so that counts as unset.
+    pub fn folder(&self) -> Option<PathBuf> {
+        let p = PathBuf::from(self.output_dir.trim());
+        p.is_absolute().then_some(p)
+    }
+
     fn path() -> PathBuf {
         crate::secrets::app_dir().join("downloader.json")
     }
@@ -183,11 +192,14 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
     };
     let platform = platform(url);
     send(Event::Starting { title: title.clone() });
+    let Some(output_dir) = settings.folder() else {
+        send(Event::Failed { reason: "Choose a download folder first.".into() });
+        return;
+    };
     if settings.announce_chatbox {
-        announce(&format!("⬇ Downloading from {platform}\n{title}"), true);
+        announce(&chat_note(Stage::Progress(0.0), platform, &title), true, true);
     }
 
-    let output_dir = PathBuf::from(&settings.output_dir);
     if let Err(e) = std::fs::create_dir_all(&output_dir) {
         send(Event::Failed { reason: format!("Couldn't create {}: {e}", output_dir.display()) });
         return;
@@ -229,13 +241,12 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
         buf
     });
 
-    let mut half_announced = false;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some((percent, speed, eta)) = parse_progress(&line) {
-                if settings.announce_chatbox && !half_announced && percent >= 50.0 {
-                    half_announced = true;
-                    announce(&format!("⬇ {title}… 50%"), false);
+                if settings.announce_chatbox && percent < 100.0 {
+                    // Skipped when the last note was under 3 s ago.
+                    announce(&chat_note(Stage::Progress(percent), platform, &title), false, false);
                 }
                 send(Event::Progress { percent, speed, eta });
             }
@@ -246,15 +257,14 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
     let stderr = stderr_thread.join().unwrap_or_default();
     match status {
         Ok(s) if s.success() => {
-            let filename = format!("{safe_stem}.mp3");
             if settings.announce_chatbox {
-                announce(&format!("✓ Saved: {title}"), true);
+                announce(&chat_note(Stage::Done, platform, &title), true, true);
             }
-            send(Event::Done { filename });
+            send(Event::Done { path: output_dir.join(format!("{safe_stem}.mp3")) });
         }
         Ok(_) => {
             if settings.announce_chatbox {
-                announce("✗ A download failed — check Chocola", false);
+                announce(&chat_note(Stage::Failed, platform, &title), false, true);
             }
             send(Event::Failed { reason: first_line(&stderr) });
         }
@@ -319,16 +329,57 @@ pub fn search(query: &str, engine: SearchEngine, max_results: usize) -> Result<V
 
 static LAST_ANNOUNCE: Mutex<Option<Instant>> = Mutex::new(None);
 
+#[derive(Clone, Copy)]
+enum Stage {
+    Progress(f32),
+    Done,
+    Failed,
+}
+
+/// What the chatbox shows for a download. Three short lines, so the bar is
+/// never cut off by VRChat's 144-char limit:
+///
+/// ```text
+/// ⬇ YouTube · 42%
+/// Song title
+/// ▰▰▰▰▱▱▱▱▱▱
+/// ```
+/// Failures stay generic: raw errors never go public.
+fn chat_note(stage: Stage, platform: &str, title: &str) -> String {
+    let mut name: String = title.trim().chars().take(60).collect();
+    if title.trim().chars().count() > 60 {
+        name.push('…');
+    }
+    match stage {
+        Stage::Progress(p) => {
+            let p = p.clamp(0.0, 100.0);
+            let filled = (p / 10.0).floor() as usize;
+            let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(10 - filled));
+            format!("⬇ {platform} · {}%\n{name}\n{bar}", p as u32)
+        }
+        Stage::Done => format!("✓ Downloaded from {platform}\n{name}"),
+        Stage::Failed => "✗ Download failed".to_string(),
+    }
+}
+
 /// Send a download note to the VRChat chatbox, clamped to VRChat's limits and
-/// throttled so we stay well inside its rate limiting (drops under 2 s).
-pub fn announce(text: &str, notify: bool) {
+/// at most every 3 s (VRChat drops faster sends). `wait` holds a note that
+/// must land (start / done / failed) until the gap has passed instead of
+/// dropping it; only call it with `wait` from a worker thread.
+fn announce(text: &str, notify: bool, wait: bool) {
     const MIN_GAP: std::time::Duration = std::time::Duration::from_secs(3);
-    {
-        let mut last = LAST_ANNOUNCE.lock().unwrap();
-        if last.map(|t| t.elapsed() < MIN_GAP).unwrap_or(false) {
+    loop {
+        let mut last = LAST_ANNOUNCE.lock().unwrap_or_else(|e| e.into_inner());
+        let since = last.map(|t| t.elapsed()).unwrap_or(MIN_GAP);
+        if since >= MIN_GAP {
+            *last = Some(Instant::now());
+            break;
+        }
+        if !wait {
             return;
         }
-        *last = Some(Instant::now());
+        drop(last);
+        std::thread::sleep(MIN_GAP - since);
     }
     crate::osc::send_chatbox(&crate::chatbox::clamp(text), notify);
 }
@@ -366,6 +417,29 @@ mod tests {
         assert_eq!(e, "--");
         // No percentage yet ("has already been downloaded") → ignored.
         assert!(parse_progress("[download] Destination: x.mp3").is_none());
+    }
+
+    #[test]
+    fn chat_notes_fit_vrchat_and_keep_the_bar() {
+        let long = "x".repeat(300);
+        let n = chat_note(Stage::Progress(42.7), "SoundCloud", &long);
+        assert!(n.chars().count() <= crate::chatbox::MAX_CHARS, "{n}");
+        assert_eq!(crate::chatbox::clamp(&n), n, "clamp must not cut the bar");
+        assert!(n.starts_with("⬇ SoundCloud · 42%\n"));
+        assert!(n.ends_with("▰▰▰▰▱▱▱▱▱▱"));
+        assert!(chat_note(Stage::Progress(100.0), "YouTube", "a").ends_with(&"▰".repeat(10)));
+        assert_eq!(chat_note(Stage::Done, "YouTube", "Song"), "✓ Downloaded from YouTube\nSong");
+        assert_eq!(chat_note(Stage::Failed, "YouTube", "secret error"), "✗ Download failed");
+    }
+
+    #[test]
+    fn relative_or_empty_folders_count_as_unset() {
+        let mut s = Settings::default();
+        assert!(s.folder().is_none());
+        s.output_dir = "output".into();
+        assert!(s.folder().is_none());
+        s.output_dir = r"C:\Users\me\Music".into();
+        assert!(s.folder().is_some());
     }
 
     #[test]
