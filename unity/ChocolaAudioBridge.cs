@@ -4,6 +4,9 @@
 // Perplexity Auto mode uses world AudioLink when present, else this Voice path.
 //
 // Menu: Tools/Aayuri/Chocola Audio Bridge
+// Needs the VRChat Avatars SDK; compiled out elsewhere so the shader's own
+// editor scripts still build in non-VRChat projects.
+#if VRC_SDK_VRCSDK3
 
 using UnityEngine;
 using UnityEditor;
@@ -22,7 +25,9 @@ public class ChocolaAudioBridge : EditorWindow
     const string AnimFolder = Folder + "/Anim";
     const string LayerName  = "ChocolaAudio";
     const string WeightParam = "ChocolaAudioWt";
-    const string ShaderName = "Aayuri/Perplexity";
+
+    // All Aayuri audio-reactive shaders the bridge can drive.
+    static readonly string[] ShaderNames = { "Aayuri/Perplexity", "Aayuri/SpectraAura", "Aayuri/Maple Eye", "Aayuri/LaserLink" };
 
     static readonly string[] OscParams  = { "ChocolaAmp", "Bass", "LowMid", "HighMid", "Treble" };
     static readonly string[] MatProps   = { "_VoiceAmp", "_VoiceBass", "_VoiceLow", "_VoiceHigh", "_VoiceTreble" };
@@ -110,9 +115,9 @@ public class ChocolaAudioBridge : EditorWindow
         Line(hasFx, "FX animator");
         Line(nParams == OscParams.Length, "OSC params  " + nParams + " / " + OscParams.Length);
         Line(hasLayer, "FX layer '" + LayerName + "'");
-        Line(nRend > 0, "Perplexity renderers  " + nRend + "  (" + nMat + " materials)");
+        Line(nRend > 0, "Aayuri shader renderers  " + nRend + "  (" + nMat + " materials)");
         if (avatarRoot != null && nRend == 0)
-            EditorGUILayout.LabelField("No Aayuri/Perplexity materials on this avatar — params will still be added so OSC echo works, but the shader won't move.", tip);
+            EditorGUILayout.LabelField("No Aayuri/Perplexity, Aayuri/SpectraAura or Aayuri/Maple Eye materials on this avatar — params will still be added so OSC echo works, but the shaders won't move.", tip);
     }
 
     static void Line(bool ok, string label)
@@ -126,18 +131,25 @@ public class ChocolaAudioBridge : EditorWindow
     void Install()
     {
         if (avatarRoot == null) return;
-        var d = avatarRoot.GetComponent<VRCAvatarDescriptor>();
-        if (d == null)
-        {
-            EditorUtility.DisplayDialog("Chocola Audio Bridge", "No VRCAvatarDescriptor on that object.", "OK");
-            return;
-        }
+        string result = InstallFor(avatarRoot);
+
+        EditorUtility.DisplayDialog("Chocola Audio Bridge",
+            "Installed.\n\n" +
+            "Expression params: ChocolaAmp, Bass, LowMid, HighMid, Treble (local, unsynced).\n" +
+            "FX layer: " + LayerName + "\n\n" + result + "\n\n" +
+            "Upload, enable OSC, load avatar, then Chocola → Shader Audio.",
+            "OK");
+    }
+
+    // Shared one-click install path. Idempotent (params added once, FX layer
+    // rebuilt). Returns a human-readable result for the caller's dialog.
+    public static string InstallFor(GameObject root)
+    {
+        if (root == null) return "No avatar selected.";
+        var d = root.GetComponent<VRCAvatarDescriptor>();
+        if (d == null) return "No VRCAvatarDescriptor on '" + root.name + "'.";
         var fx = GetFx(d);
-        if (fx == null)
-        {
-            EditorUtility.DisplayDialog("Chocola Audio Bridge", "Avatar has no FX animator on baseAnimationLayers.", "OK");
-            return;
-        }
+        if (fx == null) return "No FX animator on baseAnimationLayers — audio bridge skipped (aura still reacts to world AudioLink).";
 
         EnsureFolders();
         AddExpressionParams(d);
@@ -145,8 +157,8 @@ public class ChocolaAudioBridge : EditorWindow
 
         List<Renderer> rends;
         int nMat;
-        FindPerplexity(avatarRoot, out nMat, out rends);
-        var paths = rends.Select(r => AnimationUtility.CalculateTransformPath(r.transform, avatarRoot.transform)).ToArray();
+        FindPerplexity(root, out nMat, out rends);
+        var paths = rends.Select(r => AnimationUtility.CalculateTransformPath(r.transform, root.transform)).ToArray();
 
         RemoveLayer(fx, LayerName);
         BuildLayer(fx, paths);
@@ -154,16 +166,9 @@ public class ChocolaAudioBridge : EditorWindow
         AssetDatabase.SaveAssets();
         AssetDatabase.Refresh();
 
-        string extra = nMat == 0
-            ? "\n\nNo Perplexity materials found — OSC params are installed, but nothing will animate until a mesh uses Aayuri/Perplexity."
-            : "\n\nDriving " + nMat + " Perplexity material(s) on " + rends.Count + " renderer(s).";
-
-        EditorUtility.DisplayDialog("Chocola Audio Bridge",
-            "Installed.\n\n" +
-            "Expression params: ChocolaAmp, Bass, LowMid, HighMid, Treble (local, unsynced).\n" +
-            "FX layer: " + LayerName + extra + "\n\n" +
-            "Upload, enable OSC, load avatar, then Chocola → Shader Audio.",
-            "OK");
+        if (nMat == 0)
+            return "Chocola OSC params installed, but no Aayuri/Perplexity or Aayuri/SpectraAura materials were found — nothing to animate yet.";
+        return "Chocola audio drives " + nMat + " Aayuri material(s) on " + rends.Count + " renderer(s).";
     }
 
     void Uninstall()
@@ -214,7 +219,7 @@ public class ChocolaAudioBridge : EditorWindow
             for (int i = 0; i < mats.Length; i++)
             {
                 var m = mats[i];
-                if (m != null && m.shader != null && m.shader.name == ShaderName)
+                if (m != null && m.shader != null && System.Array.IndexOf(ShaderNames, m.shader.name) >= 0)
                 {
                     nMat++;
                     hit = true;
@@ -361,3 +366,4 @@ public class ChocolaAudioBridge : EditorWindow
         EditorUtility.SetDirty(fx);
     }
 }
+#endif
