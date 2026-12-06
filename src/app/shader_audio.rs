@@ -108,44 +108,76 @@ fn hero(ui: &mut egui::Ui) {
         ui.add_space(8.0);
         progress_line(ui, level);
 
-        if matches!(st.state, State::Silent | State::Error) && !st.detail.is_empty() {
+        // The callout slot is always the same size while capturing, so signal
+        // coming and going never shifts anything below this card.
+        if st.state != State::Off {
             ui.add_space(14.0);
-            callout(ui, &st);
+            let show = matches!(st.state, State::Silent | State::Error) && !st.detail.is_empty();
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), CALLOUT_H),
+                egui::Sense::hover(),
+            );
+            if show {
+                callout(ui, rect, &st);
+            }
         }
     });
 }
 
 /// Tinted strip that says what's wrong and offers the fix as a button.
-fn callout(ui: &mut egui::Ui, st: &loopback::Status) {
+/// Painted into a fixed rect — one content line, whatever the state — so the
+/// hero card never changes size when the signal comes and goes.
+const CALLOUT_H: f32 = 50.0;
+
+fn callout(ui: &mut egui::Ui, rect: egui::Rect, st: &loopback::Status) {
     let color = if st.state == State::Error { bad() } else { warn() };
     let on_device = !loopback::get_device_id().is_empty();
-    egui::Frame::none()
-        .fill(color.gamma_multiply(0.10))
-        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.35)))
-        .rounding(10.0)
-        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("\u{F0026}").size(18.0).color(color));
-                ui.add_space(4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if on_device {
-                        let btn = egui::Button::new(egui::RichText::new("Use Auto").strong().color(t().chrome))
-                            .fill(t().accent)
-                            .rounding(8.0)
-                            .min_size(egui::vec2(96.0, 30.0));
-                        if ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            loopback::set_device_id("");
-                        }
-                        ui.add_space(8.0);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&st.detail).size(13.0).color(t().text)).wrap(true));
-                    });
-                });
-            });
-        });
+    ui.painter_at(rect).rect(
+        rect.shrink(0.5),
+        10.0,
+        color.gamma_multiply(0.10),
+        egui::Stroke::new(1.0, color.gamma_multiply(0.35)),
+    );
+
+    let icon_x = rect.left() + 14.0;
+    ui.painter_at(rect).text(
+        egui::pos2(icon_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "\u{F0026}",
+        egui::FontId::proportional(18.0),
+        color,
+    );
+
+    // The button owns the right edge; the message truncates to one line.
+    let right = if on_device { rect.right() - 120.0 } else { rect.right() - 12.0 };
+    let text_left = icon_x + 26.0;
+    if right - text_left > 40.0 {
+        let label = egui::Rect::from_min_max(
+            egui::pos2(text_left, rect.center().y - 10.0),
+            egui::pos2(right, rect.center().y + 10.0),
+        );
+        ui.put(
+            label,
+            egui::Label::new(egui::RichText::new(&st.detail).size(13.0).color(t().text))
+                .truncate(true)
+                .selectable(false),
+        );
+    }
+    if on_device {
+        let btn_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 108.0, rect.center().y - 15.0),
+            egui::pos2(rect.right() - 12.0, rect.center().y + 15.0),
+        );
+        let btn = egui::Button::new(egui::RichText::new("Use Auto").strong().color(t().chrome))
+            .fill(t().accent)
+            .rounding(8.0);
+        if ui.put(btn_rect, btn)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            loopback::set_device_id("");
+        }
+    }
 }
 
 /// Mirrored bars around a centre line with a soft reflection. With no
@@ -274,27 +306,25 @@ fn vrchat(ui: &mut egui::Ui) {
     ui.label(overline("VRCHAT"));
     ui.add_space(10.0);
     let echo = loopback::feedback_recent(4000);
-    if echo {
-        pill(ui, "●  Avatar is receiving", live());
+    let (status, status_color) = if echo {
+        ("●  Avatar is receiving", live())
     } else {
-        pill(ui, "●  Not connected", t().text_muted);
-    }
+        ("●  Not connected", t().text_muted)
+    };
+    pill(ui, status, status_color);
     ui.add_space(8.0);
-    if echo {
-        ui.horizontal_wrapped(|ui| {
-            for key in ["ChocolaAmp", "Bass", "LowMid", "HighMid", "Treble"] {
-                if let Some(v) = loopback::feedback_value(&format!("/avatar/parameters/{key}")) {
-                    pill(ui, &format!("{key} {v:.2}"), t().accent_light);
-                }
-            }
-        });
-    } else {
-        ui.label(
-            egui::RichText::new("Turn on OSC in VRChat (Action Menu → Options → OSC) and wear an avatar with the Chocola Audio connector.")
-                .size(13.0)
-                .color(t().text_dim),
-        );
-    }
+    // All five pills are always drawn — "—" until the avatar echoes — so the
+    // page never shifts when the connection comes and goes.
+    ui.horizontal_wrapped(|ui| {
+        for key in ["ChocolaAmp", "Bass", "LowMid", "HighMid", "Treble"] {
+            let label = match loopback::feedback_value(&format!("/avatar/parameters/{key}")) {
+                Some(v) if echo => format!("{key} {v:.2}"),
+                _ => format!("{key} —"),
+            };
+            let color = if echo { t().accent_light } else { t().text_muted };
+            pill(ui, &label, color);
+        }
+    });
     ui.add_space(12.0);
     install_shader(ui);
     ui.add_space(6.0);
@@ -302,10 +332,11 @@ fn vrchat(ui: &mut egui::Ui) {
         .id_source("shader_setup")
         .show(ui, |ui| {
             for line in [
-                "1.  Pick your avatar project with the button above, then press Install in Unity.",
-                "2.  Unity → Tools → Aayuri → Chocola Audio Bridge → Install Connector, then upload.",
-                "3.  In AudioLink worlds the world's music takes over; everywhere else Chocola drives it.",
-                "4.  Sends ChocolaAmp, audioLink_amplitude/volume, Bass, LowMid, HighMid, Treble.",
+                "1.  Turn on OSC in VRChat (Action Menu → Options → OSC → Enabled) and wear an avatar with the Chocola Audio connector.",
+                "2.  Pick your avatar project with the button above, then press Install in Unity.",
+                "3.  Unity → Tools → Aayuri → Chocola Audio Bridge → Install Connector, then upload.",
+                "4.  In AudioLink worlds the world's music takes over; everywhere else Chocola drives it.",
+                "5.  Sends ChocolaAmp, audioLink_amplitude/volume, Bass, LowMid, HighMid, Treble.",
             ] {
                 ui.label(egui::RichText::new(line).size(12.5).color(t().text_dim));
             }
