@@ -1,5 +1,5 @@
 //! "Install in Unity" on the Shader Audio page: fetches the latest Perplexity
-//! shader release (shader + Chocola Audio Bridge setup script) from Codeberg,
+//! shader release (shader + Chocola Audio Bridge setup script) from GitHub,
 //! checks it was signed with the Chocola shader key, and gets Unity's own
 //! import window to open for it in the user's avatar project.
 //!
@@ -24,7 +24,7 @@ use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str =
-    "https://codeberg.org/api/v1/repos/notaayuri/PerplexityShader/releases/latest";
+    "https://api.github.com/repos/aafidev/PerplexityShader/releases/latest";
 const PUBLIC_KEY: &str = include_str!("../shader-signing.pub");
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
@@ -125,7 +125,7 @@ fn install_latest() -> Result<String, String> {
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json())
-        .map_err(|e| format!("Couldn't reach Codeberg: {}", e.without_url()))?;
+        .map_err(|e| format!("Couldn't reach GitHub: {}", e.without_url()))?;
 
     let package = release
         .assets

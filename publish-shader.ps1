@@ -1,4 +1,4 @@
-# Signs a Perplexity shader package and publishes it as a Codeberg release,
+# Signs a Perplexity shader package and publishes it as a GitHub release,
 # which Chocola's "Install in Unity" button downloads and verifies.
 #
 #   1. In Unity: Tools > Aayuri > Export Perplexity Shader Package
@@ -18,7 +18,7 @@ param(
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Security
 
-$Repo      = "notaayuri/PerplexityShader"
+$Repo      = "aafidev/PerplexityShader"
 $Folder    = "Assets/Aayuri's Shaders/Perplexity Shader - Aayuri"
 $PubKey    = Join-Path $PSScriptRoot "shader-signing.pub"
 $SecretKey = Join-Path $HOME ".minisign\chocola-shaders.key.dpapi"
@@ -77,27 +77,14 @@ if ($LASTEXITCODE -ne 0) { throw "The new signature doesn't verify against shade
 Write-Host "Signed: $sig"
 if ($SignOnly) { return }
 
-# --- Publish to Codeberg with the login Git already uses (never printed).
-$cred = "protocol=https`nhost=codeberg.org`n`n" | git credential fill
-$token = ($cred | Where-Object { $_ -like "password=*" }) -replace '^password=', ''
-if (-not $token) { throw "No Codeberg login found. Run 'git fetch' in the shader repo and sign in." }
-$api = "https://codeberg.org/api/v1/repos/$Repo"
-$headers = @{ Authorization = "token $token" }
-
-try {
-    Invoke-RestMethod "$api/tags/$tag" -Headers $headers | Out-Null
-} catch {
-    throw "Tag $tag isn't on Codeberg yet. Push it first: git push origin $tag"
+# --- Publish to GitHub with the gh CLI (it holds the login; no token here).
+if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+    throw "The GitHub CLI isn't installed. Install it and run 'gh auth login'."
 }
-$body = @{ tag_name = $tag; name = "Perplexity $tag"; body = $Notes } | ConvertTo-Json
-$release = Invoke-RestMethod "$api/releases" -Method Post -Headers $headers `
-    -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
-
-foreach ($file in @($Package, $sig)) {
-    $leaf = Split-Path -Leaf $file
-    # curl reads the auth header from stdin, so the token never appears on a command line.
-    "header = `"Authorization: token $token`"" |
-        curl.exe -sS --fail -K - -F "attachment=@$file" "$api/releases/$($release.id)/assets?name=$leaf" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Uploading $leaf failed." }
+gh api "repos/$Repo/commits/$tag" *> $null
+if ($LASTEXITCODE -ne 0) {
+    throw "Tag $tag isn't on GitHub yet. Push it first: git push origin $tag"
 }
-Write-Host "Published $($release.html_url)"
+gh release create $tag --repo $Repo --title "Perplexity $tag" --notes $Notes "$Package" "$sig"
+if ($LASTEXITCODE -ne 0) { throw "Publishing the release failed." }
+Write-Host "Published https://github.com/$Repo/releases/tag/$tag"
