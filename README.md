@@ -23,7 +23,7 @@ Chocola puts the usual VRChat side tools in one place: music in the chatbox, Dis
 - **Shader Audio.** Listens to one app (or an audio device you pick) and sends loudness plus four frequency bands to your avatar over OSC. Audio-reactive shaders react to your music even in worlds without AudioLink.
 - **Friends.** A friends page in the style of VRCX: who's online and where, an activity feed, friend requests, user search and profiles.
 - **Playspace height.** Moves you up or down in SteamVR from the desktop or the dashboard. Every change is measured from your original height, so it doesn't creep over time.
-- **Smaller things.** Weather in the chatbox, a YouTube audio downloader, and fonts that cover Japanese, Chinese, Korean, Thai and emoji in names and statuses.
+- **Smaller things.** Weather in the chatbox, an audio downloader (YouTube, SoundCloud, Bandcamp — anything yt-dlp supports) that can announce its progress in your chatbox, and fonts that cover Japanese, Chinese, Korean, Thai and emoji in names and statuses.
 
 ## Install
 
@@ -38,7 +38,7 @@ Some features need extra setup:
 | SteamVR overlay, playspace height | SteamVR |
 | Spotify | Your own Spotify developer app (see below) |
 | Weather | A free [OpenWeatherMap](https://openweathermap.org/api) key |
-| YouTube downloads | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on your PATH |
+| Audio downloads | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on your PATH |
 
 ## Setup
 

@@ -14,6 +14,7 @@ mod vrchat_api;
 mod vr_overlay;
 mod playspace;
 mod chatbox;
+mod console;
 mod discord_ipc;
 mod theme;
 mod style;
@@ -43,6 +44,9 @@ fn main() -> eframe::Result<()> {
     #[cfg(debug_assertions)]
     dotenv::dotenv().ok();
 
+    crate::console::init();
+    crate::console::step("starting background workers");
+
     // Setup Ctrl+C handler
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
@@ -57,6 +61,7 @@ fn main() -> eframe::Result<()> {
     loopback::spawn();
     // Webcam face tracking → OSC (idles until enabled in the UI).
 
+    crate::console::step("loading the window icon");
     let icon = load_window_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -14,10 +14,7 @@ use crate::rspotify::delete_spotify_token_cache;
 use crate::rspotify::SPOTIFY_AUTH_CODE_SENDER_RECEIVER;
 use crate::rspotify::SPOTIFY_AUTH_NEEDED_SENDER_RECEIVER;
 use crate::theme::{Theme, ThemeId};
-use crate::ytdl::download_youtube_audio;
 use open;
-use rfd::FileDialog;
-use std::path::PathBuf;
 
 mod shader_audio;
 mod social;
@@ -236,9 +233,10 @@ pub struct AppMonitor {
     spotify_update_receiver: Option<std::sync::mpsc::Receiver<Option<crate::rspotify::NowPlayingInfo>>>,
 
     pub youtube_url: String,
-    pub ytdl_status: String,
-    ytdl_status_sender: Option<std::sync::mpsc::Sender<String>>,
-    ytdl_status_receiver: Option<std::sync::mpsc::Receiver<String>>,
+    /// Live download jobs, newest last.
+    pub download_jobs: Vec<DownloadJob>,
+    pub dl_settings: crate::ytdl::Settings,
+    pub yt_search_engine: crate::ytdl::SearchEngine,
 
     pub yt_search_query: String,
     pub yt_search_results: Vec<YouTubeVideo>,
@@ -353,9 +351,30 @@ pub struct AppMonitor {
     chatbox: crate::chatbox::Settings,
 }
 
+#[derive(Clone)]
 pub struct YouTubeVideo {
     pub title: String,
     pub url: String,
+}
+
+/// What one download job is doing, for the downloads card.
+#[derive(Clone)]
+enum JobState {
+    Resolving,
+    Downloading,
+    Done(String),
+    Failed(String),
+}
+
+pub struct DownloadJob {
+    title: String,
+    platform: String,
+    state: JobState,
+    percent: f32,
+    speed: String,
+    eta: String,
+    finished_at: Option<Instant>,
+    receiver: Option<std::sync::mpsc::Receiver<crate::ytdl::Event>>,
 }
 
 fn unix_timestamp_now() -> u64 {
@@ -578,12 +597,26 @@ fn overline(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into()).size(10.0).color(t().text_muted)
 }
 
+const FAILED: egui::Color32 = egui::Color32::from_rgb(226, 109, 90);
+
+/// Small colored site tag, e.g. " YouTube ".
+fn platform_pill(ui: &mut egui::Ui, name: &str) {
+    ui.label(
+        egui::RichText::new(format!(" {name} "))
+            .size(11.0)
+            .background_color(t().accent_light)
+            .color(t().chrome)
+            .strong(),
+    );
+}
+
 fn label_dim(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into()).size(14.0).color(t().text_dim)
 }
 
 impl Default for AppMonitor {
     fn default() -> Self {
+        crate::console::step("unlocking the key store");
         let (tx_request, rx_request) = mpsc::channel::<()>();
         let (tx_apps, rx_apps) = mpsc::channel::<Vec<String>>();
 
@@ -654,8 +687,7 @@ impl Default for AppMonitor {
             }
         });
 
-        let (ytdl_status_sender, ytdl_status_receiver) = std::sync::mpsc::channel();
-
+        crate::console::step("watching media sessions");
         // Media Session polling thread (every 2 s)
         let (media_sender, media_receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -669,11 +701,13 @@ impl Default for AppMonitor {
 
         // VRChat presence is polled by the API worker (VRCX-style) — no log parsing.
 
+        crate::console::step("starting the VRChat feed");
         // VRChat friend manager worker
         let (vrc_cmd_tx, vrc_cmd_rx) = std::sync::mpsc::channel::<crate::vrchat_api::VRChatCommand>();
         let (vrc_evt_tx, vrc_evt_rx) = std::sync::mpsc::channel::<crate::vrchat_api::VRChatEvent>();
         crate::vrchat_api::spawn_worker(vrc_cmd_rx, vrc_evt_tx);
 
+        crate::console::step("fetching the weather");
         let (weather_result_sender, weather_result_receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -685,11 +719,14 @@ impl Default for AppMonitor {
             }
         });
 
+        crate::console::step("restoring the Spotify session");
         // Spotify: try to restore an existing cached session on startup so the
         // user doesn't have to click "Authenticate" every launch.
         std::thread::spawn(|| {
             crate::rspotify::try_restore_spotify_from_cache_blocking();
         });
+
+        crate::console::step("laying out the window");
 
         Self {
             custom_text: String::new(),
@@ -731,9 +768,9 @@ impl Default for AppMonitor {
             spotify_update_receiver: Some(spotify_update_receiver),
 
             youtube_url: String::new(),
-            ytdl_status: String::new(),
-            ytdl_status_sender: Some(ytdl_status_sender),
-            ytdl_status_receiver: Some(ytdl_status_receiver),
+            download_jobs: Vec::new(),
+            dl_settings: crate::ytdl::Settings::load(),
+            yt_search_engine: crate::ytdl::SearchEngine::YouTube,
 
             yt_search_query: String::new(),
             yt_search_results: Vec::new(),
@@ -848,6 +885,7 @@ impl Default for AppMonitor {
 
 impl eframe::App for AppMonitor {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        Self::boot_finished();
         // Load fonts once
         if !self.fonts_loaded {
             ctx.set_fonts(crate::fonts::egui_definitions());
@@ -1055,11 +1093,37 @@ impl eframe::App for AppMonitor {
             }
         }
 
-        if let Some(receiver) = &self.ytdl_status_receiver {
-            if let Ok(msg) = receiver.try_recv() {
-                self.ytdl_status = msg;
+        // Download jobs: drain their event streams into the download cards.
+        for job in &mut self.download_jobs {
+            loop {
+                let ev = {
+                    let Some(rx) = &job.receiver else { break };
+                    rx.try_recv().ok()
+                };
+                let Some(ev) = ev else { break };
+                match ev {
+                    crate::ytdl::Event::Starting { title } => job.title = title,
+                    crate::ytdl::Event::Progress { percent, speed, eta } => {
+                        job.state = JobState::Downloading;
+                        job.percent = percent;
+                        job.speed = speed;
+                        job.eta = eta;
+                    }
+                    crate::ytdl::Event::Done { filename } => {
+                        job.state = JobState::Done(filename);
+                        job.finished_at = Some(Instant::now());
+                    }
+                    crate::ytdl::Event::Failed { reason } => {
+                        job.state = JobState::Failed(reason);
+                        job.finished_at = Some(Instant::now());
+                    }
+                }
             }
         }
+        // Finished cards linger a little, then go away.
+        self.download_jobs.retain(|j| {
+            j.finished_at.map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(true)
+        });
 
         if let Some(receiver) = &self.weather_result_receiver {
             while let Ok(result) = receiver.try_recv() {
@@ -1453,97 +1517,142 @@ impl eframe::App for AppMonitor {
                     MenuSection::YtDl => {
                         ui.label(section_heading(MenuSection::YtDl.title()));
                         ui.add_space(2.0);
-                        ui.label(label_dim("Download or search YouTube audio."));
+                        ui.label(label_dim(
+                            "Download audio from YouTube, SoundCloud, Bandcamp — any site yt-dlp supports.",
+                        ));
+                        ui.add_space(10.0);
+
+                        ui.horizontal(|ui| {
+                            let mut announce = self.dl_settings.announce_chatbox;
+                            if switch(ui, &mut announce, "Announce in VRChat chatbox").on_hover_text(
+                                "Shows the download and its progress in your VRChat chatbox.",
+                            ).changed() {
+                                self.dl_settings.announce_chatbox = announce;
+                                self.dl_settings.save();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(label_dim("Save to"));
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.dl_settings.output_dir)
+                                    .desired_width(240.0),
+                            );
+                            if resp.lost_focus() {
+                                self.dl_settings.save();
+                            }
+                        });
                         ui.add_space(10.0);
 
                         card_frame().show(ui, |ui| {
-                            ui.label(
-                                overline("DOWNLOAD BY URL"),
-                            );
+                            ui.label(overline("PASTE A LINK"));
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.youtube_url)
-                                        .hint_text("https://youtube.com/watch?v=…")
-                                        .desired_width(ui.available_width() - 130.0),
+                                        .hint_text("https://youtube.com/watch?v=…  ·  https://soundcloud.com/…")
+                                        .desired_width(ui.available_width() - 150.0),
                                 );
-                                if ui
-                                    .button("  Download Audio")
-                                    .clicked()
-                                {
-                                    let url = self.youtube_url.clone();
-                                    let ytdl_status_sender =
-                                        self.ytdl_status_sender.as_ref().unwrap().clone();
-                                    let title = match crate::ytdl::get_title(&url) {
-                                        Ok(t) => Some(t),
-                                        Err(e) => {
-                                            let _ = ytdl_status_sender.send(e);
-                                            None
+                                if !self.youtube_url.trim().is_empty() {
+                                    platform_pill(ui, crate::ytdl::platform(&self.youtube_url));
+                                }
+                                if ui.button("  Download Audio").clicked() {
+                                    let url = self.youtube_url.trim().to_string();
+                                    self.spawn_download(url, None);
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        card_frame().show(ui, |ui| {
+                            ui.label(overline("DOWNLOADS"));
+                            ui.add_space(6.0);
+                            if self.download_jobs.is_empty() {
+                                ui.label(label_dim("Nothing downloading yet — paste a link or search below."));
+                            }
+                            for job in &self.download_jobs {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let now = ui.input(|i| i.time);
+                                    let spinner = crate::console::SPINNER
+                                        [(now * 12.0) as usize % crate::console::SPINNER.len()];
+                                    match &job.state {
+                                        JobState::Resolving => {
+                                            ui.label(egui::RichText::new(spinner).color(t().accent));
+                                            ui.label(label_dim("resolving…"));
                                         }
-                                    };
-                                    let title =
-                                        title.unwrap_or_else(|| "yt_audio".to_string());
-                                    let default_name = format!("{}.mp3", title);
-                                    if let Some(path) = FileDialog::new()
-                                        .set_title("Save YouTube Audio As")
-                                        .set_file_name(&default_name)
-                                        .save_file()
-                                    {
-                                        std::thread::spawn(move || {
-                                            let output_dir = path
-                                                .parent()
-                                                .map(|p| p.to_path_buf())
-                                                .unwrap_or_else(|| PathBuf::from("output"));
-                                            let result =
-                                                download_youtube_audio(&url, &output_dir);
-                                            let msg = match result {
-                                                Ok(f) => format!("Download complete: {f}"),
-                                                Err(e) => format!("Download failed: {e}"),
-                                            };
-                                            let _ = ytdl_status_sender.send(msg);
-                                        });
-                                    } else {
-                                        let msg =
-                                            "Download cancelled.".to_string();
-                                        let _ = ytdl_status_sender.send(msg.clone());
+                                        JobState::Downloading => {
+                                            ui.add(
+                                                egui::ProgressBar::new((job.percent / 100.0).clamp(0.0, 1.0))
+                                                    .desired_width(ui.available_width() - 160.0)
+                                                    .text(format!(
+                                                        "{}% · {} · ETA {}",
+                                                        job.percent as i32, job.speed, job.eta
+                                                    )),
+                                            );
+                                        }
+                                        JobState::Done(file) => {
+                                            ui.label(egui::RichText::new("✓").color(t().accent));
+                                            ui.label(
+                                                egui::RichText::new(format!("Saved {}", file))
+                                                    .size(13.0)
+                                                    .color(t().text_dim)
+                                                    .strong(),
+                                            );
+                                        }
+                                        JobState::Failed(reason) => {
+                                            ui.label(egui::RichText::new("✗").color(FAILED));
+                                            ui.label(
+                                                egui::RichText::new(reason.clone())
+                                                    .size(13.0)
+                                                    .color(FAILED),
+                                            );
+                                        }
+                                    }
+                                    if !job.platform.is_empty() {
+                                        platform_pill(ui, &job.platform);
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        card_frame().show(ui, |ui| {
+                            ui.label(overline("SEARCH"));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                for engine in [
+                                    crate::ytdl::SearchEngine::YouTube,
+                                    crate::ytdl::SearchEngine::SoundCloud,
+                                ] {
+                                    if chip(ui, engine.name(), self.yt_search_engine == engine).clicked() {
+                                        self.yt_search_engine = engine;
                                     }
                                 }
                             });
-
-                            if !self.ytdl_status.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(&self.ytdl_status)
-                                        .size(13.0)
-                                        .color(t().text_dim),
-                                );
-                            }
-
-                        ui.add_space(14.0);
-
-                        card_frame().show(ui, |ui| {
-                            ui.label(
-                                overline("SEARCH YOUTUBE"),
-                            );
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 let search_resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.yt_search_query)
-                                        .hint_text("Search YouTube…")
+                                        .hint_text(format!("Search {}…", self.yt_search_engine.name()))
                                         .desired_width(ui.available_width() - 110.0),
                                 );
                                 let search_key = search_resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if ui.button("󰍉  Search").clicked() || search_key {
+                                if ui.button("  Search").clicked() || search_key {
                                     let query = self.yt_search_query.trim().to_string();
                                     if !query.is_empty() {
+                                        let engine = self.yt_search_engine;
                                         self.yt_search_status =
-                                            format!("Searching for \"{}\"…", query);
+                                            format!("Searching {} for \"{}\"…", engine.name(), query);
                                         let (tx, rx) = std::sync::mpsc::channel();
                                         std::thread::spawn(move || {
-                                            let result = crate::ytdl::search_youtube(&query, 10)
-                                                .map(|list| list.into_iter().map(|(title, url)| YouTubeVideo { title, url }).collect::<Vec<_>>())
-                                                .map_err(|e| format!("{e}"));
+                                            let result = crate::ytdl::search(&query, engine, 10).map(|list| {
+                                                list.into_iter()
+                                                    .map(|(title, url)| YouTubeVideo { title, url })
+                                                    .collect::<Vec<_>>()
+                                            });
                                             let _ = tx.send(result);
                                         });
                                         self.yt_search_result_receiver = Some(rx);
@@ -1552,24 +1661,17 @@ impl eframe::App for AppMonitor {
                             });
                             ui.add_space(6.0);
 
-                        });
-
-
-
                             if let Some(receiver) = &self.yt_search_result_receiver {
                                 if let Ok(result) = receiver.try_recv() {
                                     match result {
                                         Ok(list) => {
-                                            self.yt_search_status = format!(
-                                                "{} results",
-                                                list.len()
-                                            );
+                                            self.yt_search_status =
+                                                format!("{} results", list.len());
                                             self.yt_search_results = list;
                                         }
                                         Err(e) => {
                                             self.yt_search_results.clear();
-                                            self.yt_search_status =
-                                                format!("Search failed: {e}");
+                                            self.yt_search_status = format!("Search failed: {e}");
                                         }
                                     }
                                     self.yt_search_result_receiver = None;
@@ -1582,47 +1684,29 @@ impl eframe::App for AppMonitor {
                             }
 
                             ui.add_space(6.0);
+                            let results = self.yt_search_results.clone();
                             egui::ScrollArea::vertical()
-                                .max_height(220.0)
+                                .max_height(240.0)
                                 .show(ui, |ui| {
-                                    for video in &self.yt_search_results {
+                                    for (i, video) in results.iter().enumerate() {
                                         ui.horizontal(|ui| {
+                                            ui.label(label_dim(format!("{:>2}.", i + 1)));
                                             if ui
-                                                .link(
-                                                    egui::RichText::new(&video.title)
-                                                        .size(13.0),
-                                                )
+                                                .link(egui::RichText::new(&video.title).size(13.0))
+                                                .on_hover_text(&video.url)
                                                 .clicked()
                                             {
                                                 let _ = open::that(&video.url);
                                             }
                                             if ui
                                                 .small_button("⬇")
-
+                                                .on_hover_text("Download to the folder above")
                                                 .clicked()
                                             {
-                                                let url = video.url.clone();
-                                                let sender = self
-                                                    .ytdl_status_sender
-                                                    .as_ref()
-                                                    .unwrap()
-                                                    .clone();
-                                                std::thread::spawn(move || {
-                                                    let output_dir = PathBuf::from("output");
-                                                    let _ = std::fs::create_dir_all(&output_dir);
-                                                    let result = download_youtube_audio(
-                                                        &url, &output_dir,
-                                                    );
-                                                    let msg = match result {
-                                                        Ok(f) => {
-                                                            format!("Download complete: {f}")
-                                                        }
-                                                        Err(e) => {
-                                                            format!("Download failed: {e}")
-                                                        }
-                                                    };
-                                                    let _ = sender.send(msg);
-                                                });
+                                                self.spawn_download(
+                                                    video.url.clone(),
+                                                    Some(video.title.clone()),
+                                                );
                                             }
                                             if ui
                                                 .small_button("⎘")
@@ -1683,6 +1767,36 @@ impl eframe::App for AppMonitor {
     }
 }
 impl AppMonitor {
+    /// First frame: the UI is up, so the boot readout finishes.
+    pub fn boot_finished() {
+        static BOOT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        let _ = BOOT.get_or_init(|| crate::console::done());
+    }
+
+    /// Kicks off one download. The UI shows it as a live card; progress and
+    /// the optional VRChat chatbox notes come from the worker thread.
+    fn spawn_download(&mut self, url: String, title: Option<String>) {
+        let (tx, rx) = std::sync::mpsc::channel::<crate::ytdl::Event>();
+        let settings = self.dl_settings.clone();
+        let job_title = title.clone().unwrap_or_default();
+        let job_platform = crate::ytdl::platform(&url).to_string();
+        std::thread::spawn(move || {
+            crate::ytdl::run_job(&url, title, &settings, &|ev| {
+                let _ = tx.send(ev);
+            });
+        });
+        self.download_jobs.push(DownloadJob {
+            title: job_title,
+            platform: job_platform,
+            state: JobState::Resolving,
+            percent: 0.0,
+            speed: String::new(),
+            eta: String::new(),
+            finished_at: None,
+            receiver: Some(rx),
+        });
+    }
+
     fn now_playing(&self) -> Option<crate::player::NowPlaying> {
         crate::player::compose(self.spotify_now_playing.as_ref(), self.spotify_polled_at, self.media_info.as_ref(), self.media_polled_at)
     }
