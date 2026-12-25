@@ -1,77 +1,88 @@
-<p align="center">
-  <img src="chocola_icon.png" width="120" alt="Chocola" />
-</p>
+# Chocola
 
-<h1 align="center">Chocola</h1>
+[![Latest release](https://img.shields.io/github/v/release/aafidev/chocola-osc?label=download&color=8b5e3c)](https://github.com/aafidev/chocola-osc/releases/latest)
 
-<p align="center">
-  A VRChat companion for Windows — desktop and SteamVR dashboard.
-  <br /><br />
-  <a href="https://github.com/aafidev/chocola-osc/releases/latest"><img src="https://img.shields.io/github/v/release/aafidev/chocola-osc?label=download&color=8b5e3c" alt="Latest release" /></a>
-  <img src="https://img.shields.io/badge/platform-Windows-555" alt="Windows" />
-  <img src="https://img.shields.io/badge/made%20with-Rust-555" alt="Rust" />
-</p>
-
----
-
-Music in the chatbox, Discord status, audio-reactive shaders, friends, and playspace height — one small native app.
+Chocola is a VRChat companion app for Windows. It puts your music in the chatbox, your world in your Discord status and your desktop audio into your avatar's shaders, plus a handful of smaller things I wanted while playing. It's one small native app that runs on the desktop and inside the SteamVR dashboard.
 
 ## What it does
 
-- **Now playing.** Spotify when you're signed in, otherwise whatever Windows is playing (YouTube, SoundCloud, foobar…). Cover art, play / pause / skip / seek. Shows in the VRChat chatbox and on a SteamVR overlay.
-- **Discord status.** In VRChat: world, thumbnail, instance type, player count, *View world* button. Outside VRChat: the track you're listening to, with a progress bar.
-- **Shader Audio.** Captures one app or a device and sends loudness + four bands to your avatar over OSC, so reactive shaders work even without world AudioLink.
-- **Friends.** VRCX-style hub: presence, activity feed, requests, search, profiles.
-- **Playspace height.** Raise or lower yourself in SteamVR from the desktop or the dashboard. Offsets are always from your original origin, so they don't drift.
-- **Extras.** Weather in the chatbox. Audio downloads (YouTube, SoundCloud, Bandcamp — anything yt-dlp supports), with optional chatbox progress. Fonts cover Japanese, Chinese, Korean, Thai, and emoji.
+The part I use most is **now playing**. Chocola follows Spotify when you're signed in, and otherwise whatever Windows is playing (YouTube in a browser, SoundCloud, foobar, anything that shows up in the Windows media controls). You get the cover, play/pause/skip/seek, and the track in your VRChat chatbox and on a SteamVR overlay. The Music page moves with the song too: the background picks up colours from the cover and pulses on the bass.
+
+**Discord status** shows your world, its thumbnail, the instance type and player count, plus a *View world* button. Outside VRChat it shows the track you're listening to.
+
+**Shader Audio** captures one app or one audio device and sends loudness and four frequency bands to your avatar over OSC. Audio-reactive shaders then work in worlds without AudioLink.
+
+**Friends** is a VRCX-style page with presence, an activity feed, friend requests, search and profiles.
+
+**Playspace height** raises or lowers you in SteamVR from the desktop or the dashboard. Offsets are always measured from your original origin, so they don't drift.
+
+Smaller things:
+
+- Weather in the chatbox.
+- An audio downloader for anything yt-dlp supports, with optional progress in the chatbox.
+- A VRChat video cache that saves world videos as VRChat loads them, so a world you come back to doesn't stream the same clip again. It's off by default and lives on the Downloader page.
+- VR battery levels sent to Home Assistant, with two blueprints (stop charging when full, charge after a session). Settings → Home Assistant.
+- Nine themes. Switching between them fades instead of snapping.
+- Fonts that cover Japanese, Chinese, Korean, Thai and emoji.
 
 ## Install
 
-1. Download **`Chocola-x.y.z-x86_64.msi`** from [Releases](https://github.com/aafidev/chocola-osc/releases/latest).
-2. Run it. It upgrades an older install in place; settings stay in `%APPDATA%\Chocola`.
-3. In VRChat: **Action Menu → Options → OSC → Enabled**.
+With [Chocolatey](https://community.chocolatey.org/packages/chocola):
 
-The installer is signed with a personal certificate, so SmartScreen may say *Unknown publisher*. **More info → Run anyway** is normal for this build.
+```powershell
+choco install chocola
+```
+
+Or grab `Chocola-x.y.z-x86_64.msi` from [Releases](https://github.com/aafidev/chocola-osc/releases/latest) and run it.
+
+Either way, then turn on OSC in VRChat: **Action Menu → Options → OSC → Enabled**.
+
+Chocola checks GitHub for new versions and downloads them in the background. When one is ready, a *Restart and update* button shows up and you don't need to come back here. `choco upgrade chocola` works too. Your settings live in `%APPDATA%\Chocola` and survive upgrades and reinstalls.
+
+The installer is signed with my personal certificate, not a commercial one, so SmartScreen will probably say *Unknown publisher*. Click **More info → Run anyway**.
+
+Some features need something extra:
 
 | Feature | Needs |
 |---|---|
 | SteamVR overlay, playspace | SteamVR running |
-| Spotify control | Your own Spotify app (below) |
-| Weather | Free [OpenWeatherMap](https://openweathermap.org/api) key |
-| Audio downloads | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on `PATH` |
+| Spotify control | Your own Spotify app (see below) |
+| Weather | A free [OpenWeatherMap](https://openweathermap.org/api) key |
+| Audio downloads, video cache | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on `PATH` |
+| VR batteries in Home Assistant | A Home Assistant URL and long-lived access token |
 
 ## Setup
 
 ### Spotify
 
 1. Create an app in the [Spotify developer dashboard](https://developer.spotify.com/dashboard).
-2. Add redirect URI `http://127.0.0.1:8000/callback`.
-3. On Chocola's **Music** page, paste Client ID and Secret under *Spotify app keys*, then sign in. The browser opens; Chocola catches the login on its own.
+2. Add the redirect URI `http://127.0.0.1:8000/callback`.
+3. On Chocola's Music page, paste the Client ID and Secret under *Spotify app keys*, then sign in. Your browser opens and Chocola picks up the login by itself.
 
 ### Shader Audio
 
-Chocola sends these avatar floats (0–1):
+Chocola sends these avatar floats, each 0 to 1:
 
 | Parameter | |
 |---|---|
 | `ChocolaAmp` | overall loudness |
 | `Bass`, `LowMid`, `HighMid`, `Treble` | frequency bands |
 
-Wire them to your shader's materials, or use the scripts in [`unity/`](unity) if the shader reads AudioLink's `_AudioTexture`.
+Wire them to your shader's materials. If your shader reads AudioLink's `_AudioTexture`, the scripts in [`unity/`](unity) do that wiring for you.
 
-**Perplexity:** on the Shader Audio page, pick your avatar project and press *Install in Unity*. Chocola downloads the signed package from [aafidev/PerplexityShader](https://github.com/aafidev/PerplexityShader), verifies it, and opens Unity's import window (starting Unity if needed).
+If you use my Perplexity shader, go to the Shader Audio page, pick your avatar project and press *Install in Unity*. Chocola downloads the signed package from [aafidev/PerplexityShader](https://github.com/aafidev/PerplexityShader), checks the signature, and opens Unity's import window (starting Unity if it isn't open).
 
 ### Weather
 
-Settings → Weather API — paste your OpenWeatherMap key. Location is looked up from your IP once per session (HTTPS).
+Paste your OpenWeatherMap key on the Settings page under Weather. Chocola looks up your rough location from your IP once per session, over HTTPS.
 
 ## Privacy
 
-Keys and logins are encrypted with Windows DPAPI (`%APPDATA%\Chocola\secrets.dpapi`), tied to your Windows account. No telemetry. Chocola only talks to VRChat, Spotify, Discord (local pipe), OpenWeatherMap, and an IP location lookup.
+Keys and logins are encrypted with Windows DPAPI in `%APPDATA%\Chocola\secrets.dpapi`, so only your Windows account can read them. There's no telemetry. Chocola talks to VRChat, Spotify, Discord (over a local pipe), OpenWeatherMap, an IP location lookup, and GitHub to check for updates and download shader packages. It only contacts Home Assistant if you set that up. Updates and shader packages are signature-checked before anything is installed, and an unsigned release is never installed.
 
 ## Building
 
-[Rust](https://rustup.rs) stable, MSVC toolchain, Windows:
+You need Windows and [Rust](https://rustup.rs) stable with the MSVC toolchain.
 
 ```sh
 git clone https://github.com/aafidev/chocola-osc.git
@@ -79,18 +90,18 @@ cd chocola-osc
 cargo run --release
 ```
 
-Installer (needs [cargo-wix](https://github.com/volks73/cargo-wix) and WiX v3):
+To build the installer you also need [cargo-wix](https://github.com/volks73/cargo-wix) and WiX v3:
 
 ```sh
 ./build-installer.sh --self-signed
 ```
 
-Optional pre-commit hook (blocks secret files / token-shaped lines):
+The Chocolatey package is in [`chocolatey/`](chocolatey). `chocolatey/pack.ps1 <version>` builds it from a published GitHub release.
+
+There's an optional pre-commit hook that blocks secret files and token-looking lines:
 
 ```sh
 git config core.hooksPath .githooks
 ```
 
----
-
-<sub>Not affiliated with VRChat, Spotify, or Discord.</sub>
+Chocola isn't affiliated with VRChat, Spotify or Discord.
