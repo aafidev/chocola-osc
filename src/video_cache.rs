@@ -34,9 +34,12 @@ use serde::{Deserialize, Serialize};
 pub const PORT: u16 = 9697;
 /// VRChat's own yt-dlp, kept next to the stub.
 const REAL_YTDLP: &str = "yt-dlp.real.exe";
-/// Present in every Chocola build (it's the needle `is_chocola` searches
-/// for), never in yt-dlp: tells our stub apart from VRChat's real tool.
-const STUB_MARKER: &[u8] = b"chocola-vrchat-ytdlp-stub/1";
+/// Present in every Chocola build, never in yt-dlp: tells our stub apart from
+/// VRChat's real tool. A `#[used]` static read through `black_box`, so the
+/// optimizer can neither drop it nor fold the comparison into immediates
+/// (which would leave the bytes out of the release exe).
+#[used]
+static STUB_MARKER: [u8; 27] = *b"chocola-vrchat-ytdlp-stub/1";
 /// Only our stub sends this. Browsers can't add custom headers to a
 /// cross-site request without a CORS preflight, which this server never
 /// answers, so web pages can't drive `/resolve`.
@@ -186,7 +189,8 @@ pub fn vrchat_ytdlp() -> Option<PathBuf> {
 }
 
 fn is_chocola(bytes: &[u8]) -> bool {
-    bytes.windows(STUB_MARKER.len()).any(|w| w == STUB_MARKER)
+    let marker: &[u8] = std::hint::black_box(&STUB_MARKER[..]);
+    bytes.windows(marker.len()).any(|w| w == marker)
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -217,11 +221,11 @@ fn patch() -> Result<bool, String> {
     let mine = std::fs::read(&me).map_err(|e| format!("Couldn't read Chocola.exe: {e}"))?;
     if target.is_file() {
         let current = std::fs::read(&target).map_err(|e| format!("Couldn't read VRChat's yt-dlp: {e}"))?;
+        if content_hash(&current) == content_hash(&mine) {
+            *VERIFIED.lock().map_err(|_| "lock")? = stamp(&target);
+            return Ok(true);
+        }
         if is_chocola(&current) {
-            if content_hash(&current) == content_hash(&mine) {
-                *VERIFIED.lock().map_err(|_| "lock")? = stamp(&target);
-                return Ok(true);
-            }
             // An older Chocola: replaced below.
         } else {
             // VRChat's yt-dlp, new or just updated by VRChat: it becomes the real one.
