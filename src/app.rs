@@ -1388,7 +1388,7 @@ impl eframe::App for AppMonitor {
                     .show_separator_line(true)
                     .show_inside(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                            updates::sidebar_notice(ui, &mut self.selected_section);
+                            updates::sidebar_notice(ui);
                             // Dev builds: shown only for an allowed VRChat account.
                             #[cfg(feature = "dev")]
                             if crate::dev::account::signed_in() {
@@ -1813,6 +1813,8 @@ impl eframe::App for AppMonitor {
                     }
                 });
             });
+
+        updates::prompt(ctx);
 
         // ── Spotify auth modal ─────────────────────────────────────────────────
         // Only shown when the auto-capture server couldn't bind (fallback mode).

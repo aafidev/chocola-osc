@@ -29,8 +29,9 @@ pub enum Status {
     Checking,
     UpToDate,
     Downloading(String),
-    /// Verified installer for `version` waiting at `path`.
-    Ready { version: String, path: PathBuf },
+    /// Verified installer for `version` waiting at `path`, with the
+    /// release's changelog (GitHub release body, Markdown).
+    Ready { version: String, path: PathBuf, notes: String },
     Failed(String),
 }
 
@@ -77,7 +78,7 @@ fn check() {
     }
     set(match fetch_update() {
         Ok(None) => Status::UpToDate,
-        Ok(Some((version, path))) => Status::Ready { version, path },
+        Ok(Some(ready)) => ready,
         Err(_) if was_ready => prev,
         Err(e) => Status::Failed(e),
     });
@@ -87,6 +88,8 @@ fn check() {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -103,8 +106,8 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
     it.next().is_none().then_some(v)
 }
 
-/// The verified MSI for a newer release, or None when up to date.
-fn fetch_update() -> Result<Option<(String, PathBuf)>, String> {
+/// `Status::Ready` for a newer, verified release, or None when up to date.
+fn fetch_update() -> Result<Option<Status>, String> {
     let current = parse_version(env!("CARGO_PKG_VERSION")).ok_or("This build has no release version.")?;
     let client = reqwest::blocking::Client::builder()
         .user_agent(concat!("Chocola/", env!("CARGO_PKG_VERSION")))
@@ -130,11 +133,12 @@ fn fetch_update() -> Result<Option<(String, PathBuf)>, String> {
     let msi = find(&msi_name).ok_or_else(|| format!("Chocola {version} has no installer yet."))?;
     let sig = find(&sig_name).ok_or_else(|| format!("Chocola {version} isn't signed, so it won't be installed."))?;
 
+    let notes = release.body.clone().unwrap_or_default();
     let dir = updates_dir();
     let path = dir.join(&msi_name);
     // Already downloaded on an earlier run: just re-check the signature.
     if verify_file(&path).is_ok() {
-        return Ok(Some((version, path)));
+        return Ok(Some(Status::Ready { version, path, notes }));
     }
     set(Status::Downloading(version.clone()));
     let sig_bytes = download(&client, &sig.browser_download_url, MAX_SIGNATURE_BYTES)?;
@@ -151,7 +155,7 @@ fn fetch_update() -> Result<Option<(String, PathBuf)>, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the update: {e}"))?;
     write_file(&dir.join(&sig_name), sig_text.as_bytes()).map_err(|e| format!("Couldn't save the update: {e}"))?;
     write_file(&path, &msi_bytes).map_err(|e| format!("Couldn't save the update: {e}"))?;
-    Ok(Some((version, path)))
+    Ok(Some(Status::Ready { version, path, notes }))
 }
 
 fn updates_dir() -> PathBuf {
