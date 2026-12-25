@@ -1,18 +1,18 @@
-//! Caches VRChat world videos (USharpVideo, VideoTXL, ProTV, PyPyDance, …)
-//! through yt-dlp as VRChat loads them, so a world you revisit doesn't have
-//! to re-stream the same clip. VRChat's own video player logs every URL it
-//! resolves to the player's output log; this tails the newest log file for
-//! that one line and queues a background download the first time each URL
-//! is seen this run (and skips it outright if it's already on disk).
+//! Saves a copy of every video VRChat's world players load (USharpVideo,
+//! VideoTXL, ProTV, PyPyDance, …) through yt-dlp. VRChat itself still streams
+//! them; this is a personal archive of what you watched. VRChat's video
+//! player logs every URL it resolves to its output log; this tails the newest
+//! log for that one line and queues a background download the first time
+//! each URL is seen this run (skipping anything already on disk).
 //!
-//! Off by default; the watcher thread idles (just sleeps) until enabled —
-//! same pattern as `vr_overlay::spawn`.
+//! Works with one switch: it saves to `Videos\VRChat Video Cache` unless the
+//! user picks another folder, and uses VRChat's own yt-dlp when there isn't
+//! one on PATH. Off by default; the watcher idles until enabled.
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -40,11 +40,15 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// The folder the user picked, same "must be absolute" rule as the
-    /// downloader's (see `ytdl::Settings::folder`).
+    /// The folder the user picked (same "must be absolute" rule as the
+    /// downloader's), else `%USERPROFILE%\Videos\VRChat Video Cache`.
     pub fn folder(&self) -> Option<PathBuf> {
         let p = PathBuf::from(self.cache_dir.trim());
-        p.is_absolute().then_some(p)
+        if p.is_absolute() {
+            return Some(p);
+        }
+        let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+        Some(home.join("Videos").join("VRChat Video Cache"))
     }
 
     fn path() -> PathBuf {
@@ -92,7 +96,7 @@ pub fn spawn(event_tx: Sender<Event>) {
                 if !enabled_flag().load(Ordering::Relaxed) {
                     continue;
                 }
-                let Some(dir) = vrchat_log_dir() else { continue };
+                let Some(dir) = vrchat_dir() else { continue };
                 let Some(log) = latest_log(&dir) else { continue };
                 if cur_log.as_deref() != Some(log.as_path()) {
                     // New session's log: start from its current end so a
@@ -127,8 +131,8 @@ pub fn spawn(event_tx: Sender<Event>) {
 }
 
 /// `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`, where every build of
-/// VRChat writes its session logs.
-fn vrchat_log_dir() -> Option<PathBuf> {
+/// VRChat writes its session logs (and keeps its `Tools\yt-dlp.exe`).
+pub fn vrchat_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?; // …\AppData\Roaming
     let appdata_root = Path::new(&appdata).parent()?.to_path_buf(); // …\AppData
     Some(appdata_root.join("LocalLow").join("VRChat").join("VRChat"))
@@ -185,7 +189,7 @@ fn queue_download(url: String, tx: Sender<Event>) {
                 return;
             }
             let settings = Settings::load();
-            let Some(dir) = settings.folder() else { return }; // not configured yet: nothing to do
+            let Some(dir) = settings.folder() else { return }; // no user profile: nowhere to save
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 let _ = tx.send(Event::Failed { url, reason: e.to_string() });
                 return;
@@ -197,10 +201,15 @@ fn queue_download(url: String, tx: Sender<Event>) {
             let _ = tx.send(Event::Queued { url: url.clone() });
 
             let out_template = dir.join(format!("{key}.%(ext)s"));
-            let mut cmd = Command::new("yt-dlp");
-            cmd.arg("-f").arg("bv*+ba/b")
-                .arg("--merge-output-format").arg("mp4")
-                .arg("--no-playlist")
+            let mut cmd = crate::ytdl::yt_dlp();
+            // Best quality needs ffmpeg to merge video + audio; without it,
+            // take the best single file that already has both.
+            if crate::ytdl::has_ffmpeg() {
+                cmd.arg("-f").arg("bv*+ba/b").arg("--merge-output-format").arg("mp4");
+            } else {
+                cmd.arg("-f").arg("b[ext=mp4]/b");
+            }
+            cmd.arg("--no-playlist")
                 .arg("-o").arg(&out_template);
             if Path::new("cookies.txt").exists() {
                 cmd.arg("--cookies").arg("cookies.txt");
@@ -221,6 +230,17 @@ fn queue_download(url: String, tx: Sender<Event>) {
             }
         })
         .ok();
+}
+
+/// (file count, total bytes) of the cache folder, for the UI.
+pub fn usage(dir: &Path) -> (usize, u64) {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()))
+                .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
+        })
+        .unwrap_or((0, 0))
 }
 
 #[cfg(test)]
@@ -244,12 +264,13 @@ mod tests {
     }
 
     #[test]
-    fn relative_or_empty_folders_count_as_unset() {
+    fn relative_or_empty_folders_use_the_default() {
         let mut s = Settings::default();
-        assert!(s.folder().is_none());
+        let default = s.folder().expect("default folder");
+        assert!(default.ends_with(r"Videos\VRChat Video Cache"));
         s.cache_dir = "cache".into();
-        assert!(s.folder().is_none());
+        assert_eq!(s.folder(), Some(default));
         s.cache_dir = r"C:\Users\me\VideoCache".into();
-        assert!(s.folder().is_some());
+        assert_eq!(s.folder(), Some(PathBuf::from(r"C:\Users\me\VideoCache")));
     }
 }

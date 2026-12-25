@@ -257,6 +257,8 @@ pub struct AppMonitor {
     video_cache_receiver: std::sync::mpsc::Receiver<crate::video_cache::Event>,
     /// Recent cache activity, newest first, capped for display.
     pub video_cache_log: Vec<crate::video_cache::Event>,
+    /// (read at, file count, bytes) of the cache folder.
+    video_cache_usage: Option<(f64, usize, u64)>,
 
     pub yt_search_query: String,
     pub yt_search_results: Vec<YouTubeVideo>,
@@ -870,6 +872,7 @@ impl Default for AppMonitor {
             video_cache_settings: crate::video_cache::Settings::load(),
             video_cache_receiver: video_cache_rx,
             video_cache_log: Vec::new(),
+            video_cache_usage: None,
 
             yt_search_query: String::new(),
             yt_search_results: Vec::new(),
@@ -1245,8 +1248,14 @@ impl eframe::App for AppMonitor {
             j.finished_at.map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(true)
         });
 
-        // Video cache: drain events into a short recent-activity feed.
+        // Video cache: drain events into a short recent-activity feed; a
+        // finished video replaces its "saving…" row.
         while let Ok(ev) = self.video_cache_receiver.try_recv() {
+            use crate::video_cache::Event;
+            if let Event::Cached { url, .. } | Event::Failed { url, .. } = &ev {
+                self.video_cache_log.retain(|e| !matches!(e, Event::Queued { url: u } if u == url));
+                self.video_cache_usage = None;
+            }
             self.video_cache_log.insert(0, ev);
         }
         self.video_cache_log.truncate(20);
@@ -1953,68 +1962,107 @@ impl AppMonitor {
         true
     }
 
-    /// Toggle + folder + recent activity for caching VRChat world videos
-    /// (USharpVideo, VideoTXL, ProTV, …) locally through yt-dlp as they play.
+    /// One switch to start saving the videos VRChat worlds play; folder,
+    /// tools and recent activity show once it's on.
     fn video_cache_card(&mut self, ui: &mut egui::Ui) {
+        use crate::video_cache::Event;
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(overline("VRCHAT VIDEO CACHE"));
             ui.add_space(8.0);
             let mut enabled = self.video_cache_settings.enabled;
-            if switch(ui, &mut enabled, "Cache videos playing in VRChat")
-                .on_hover_text("Saves a local copy of every video a world's player loads, through yt-dlp.")
-                .changed()
-            {
-                if enabled && self.video_cache_settings.folder().is_none() && !self.pick_video_cache_folder() {
-                    enabled = false; // folder choice cancelled: stay off
-                }
+            if switch(ui, &mut enabled, "Save videos that play in VRChat").changed() {
                 self.video_cache_settings.enabled = enabled;
                 self.video_cache_settings.save();
+                self.video_cache_usage = None;
             }
-            if enabled {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let folder = self.video_cache_settings.folder();
-                    ui.label(egui::RichText::new("\u{F024B}").size(16.0).color(if folder.is_some() { t().accent } else { t().text_muted }));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(dir) = &folder {
-                            if ui.button("Change…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                self.pick_video_cache_folder();
-                            }
-                            if ui
-                                .add_enabled(dir.is_dir(), egui::Button::new("\u{F0770}  Open"))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                let _ = open::that(dir);
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(dir.display().to_string()).size(13.0).color(t().text))
-                                        .truncate(true),
-                                )
+            ui.add_space(2.0);
+            ui.label(label_dim(
+                "Keeps a copy of every video a world's player loads. VRChat still streams them; this is your own archive.",
+            ));
+            if !enabled {
+                return;
+            }
+            let folder = self.video_cache_settings.folder();
+            let yt_dlp = crate::ytdl::yt_dlp_path();
+            ui.add_space(12.0);
+
+            // Status line: ready, or exactly what's missing.
+            ui.horizontal(|ui| {
+                let (color, text) = match (&folder, &yt_dlp) {
+                    (None, _) => (t().text_muted, "Pick a folder to save videos in."),
+                    (_, None) => (t().text_muted, "Needs yt-dlp: play any video in VRChat once (VRChat installs its own copy), or install yt-dlp."),
+                    _ => (t().accent, "Watching VRChat. New videos are saved as they start playing."),
+                };
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(t().text)).wrap(true));
+            });
+            if yt_dlp.is_some() && !crate::ytdl::has_ffmpeg() {
+                ui.label(label_dim("Without ffmpeg, YouTube videos save at up to 360p. Install ffmpeg for full quality."));
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("\u{F024B}").size(16.0).color(t().accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if folder.is_some() { "Change…" } else { "Choose folder…" };
+                    if ui.button(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.pick_video_cache_folder();
+                        self.video_cache_usage = None;
+                    }
+                    if let Some(dir) = &folder {
+                        if ui.button("\u{F0770}  Open").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            let _ = std::fs::create_dir_all(dir);
+                            let _ = open::that(dir);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(dir.display().to_string()).size(13.0).color(t().text)).truncate(true))
                                 .on_hover_text(dir.display().to_string());
-                            });
-                        } else if ui.button("Choose folder…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.pick_video_cache_folder();
-                        }
-                    });
+                        });
+                    }
                 });
-                if !self.video_cache_log.is_empty() {
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                        for ev in &self.video_cache_log {
-                            let text = match ev {
-                                crate::video_cache::Event::Queued { url } => format!("⬇ Caching {url}"),
-                                crate::video_cache::Event::Cached { url, path } => {
-                                    format!("✓ Cached {url} → {}", path.display())
-                                }
-                                crate::video_cache::Event::Failed { url, reason } => format!("✗ {url}: {reason}"),
-                            };
-                            ui.label(label_dim(text));
-                        }
-                    });
+            });
+
+            // Folder usage, re-read every few seconds (not every frame).
+            if let Some(dir) = &folder {
+                let now = ui.input(|i| i.time);
+                if self.video_cache_usage.map_or(true, |(at, ..)| now - at > 5.0) {
+                    let (n, bytes) = crate::video_cache::usage(dir);
+                    self.video_cache_usage = Some((now, n, bytes));
                 }
+                if let Some((_, n, bytes)) = self.video_cache_usage {
+                    let size = if bytes >= 1 << 30 { format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64) } else { format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64) };
+                    let videos = if n == 1 { "1 video".to_string() } else { format!("{n} videos") };
+                    ui.label(label_dim(format!("{videos} · {size}")));
+                }
+            }
+
+            if !self.video_cache_log.is_empty() {
+                ui.add_space(10.0);
+                ui.label(overline("RECENT"));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_source("video_cache_log").max_height(132.0).show(ui, |ui| {
+                    for ev in &self.video_cache_log {
+                        let (icon, color, url, note, file) = match ev {
+                            Event::Queued { url } => ("\u{F01DA}", t().text_dim, url, "saving…".to_string(), None),
+                            Event::Cached { url, path } => ("\u{F05E0}", t().accent, url, "saved · click to play".to_string(), Some(path)),
+                            Event::Failed { url, reason } => ("\u{F0159}", t().text_muted, url, reason.clone(), None),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(icon).size(13.0).color(color));
+                            let short = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+                            let resp = ui
+                                .add(egui::Label::new(egui::RichText::new(short).size(12.5).color(t().text)).truncate(true).sense(egui::Sense::click()))
+                                .on_hover_text(format!("{url}\n{note}"));
+                            if let Some(file) = file {
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    let _ = open::that(file);
+                                }
+                            }
+                        });
+                    }
+                });
             }
         });
     }

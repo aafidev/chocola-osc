@@ -32,7 +32,7 @@ Smaller things:
 
 - Weather in the chatbox.
 - An audio downloader for anything yt-dlp supports, with optional progress in the chatbox.
-- A VRChat video cache that saves world videos as VRChat loads them, so a world you come back to doesn't stream the same clip again. It's off by default and lives on the Downloader page.
+- A VRChat video archive: flip one switch on the Downloader page and Chocola saves a copy of every video a world plays, into `Videos\VRChat Video Cache`. VRChat still streams them as usual; this is your own copy.
 - VR battery levels sent to Home Assistant, with two blueprints (stop charging when full, charge after a session). Settings → Home Assistant.
 - Nine themes. Switching between them fades instead of snapping.
 - Fonts that cover Japanese, Chinese, Korean, Thai and emoji.
@@ -60,7 +60,8 @@ Some features need something extra:
 | SteamVR overlay, playspace | SteamVR running |
 | Spotify control | Your own Spotify app (see below) |
 | Weather | A free [OpenWeatherMap](https://openweathermap.org/api) key |
-| Audio downloads, video cache | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on `PATH` |
+| Audio downloads | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on `PATH` |
+| Video archive | Nothing extra: it uses VRChat's own yt-dlp if you don't have one. ffmpeg on `PATH` gets you full-quality YouTube |
 | VR batteries in Home Assistant | A Home Assistant URL and long-lived access token |
 
 ## Setup

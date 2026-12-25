@@ -15,6 +15,34 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// First `name` found on `PATH`.
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+/// The yt-dlp to run: the user's own on `PATH`, else the copy VRChat keeps
+/// for its video players (there once VRChat has played any video). None
+/// when neither exists.
+pub fn yt_dlp_path() -> Option<PathBuf> {
+    on_path("yt-dlp.exe").or_else(|| {
+        let vrchat = crate::video_cache::vrchat_dir()?.join("Tools").join("yt-dlp.exe");
+        vrchat.is_file().then_some(vrchat)
+    })
+}
+
+/// Whether ffmpeg is available (lets yt-dlp merge separate video + audio).
+pub fn has_ffmpeg() -> bool {
+    on_path("ffmpeg.exe").is_some()
+}
+
+/// A yt-dlp command (falls back to the bare name so a missing binary still
+/// fails with a clear "couldn't start" error).
+pub fn yt_dlp() -> Command {
+    Command::new(yt_dlp_path().unwrap_or_else(|| PathBuf::from("yt-dlp")))
+}
+
 /// Live state of a download, streamed to the UI thread.
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -143,7 +171,7 @@ pub fn platform(url: &str) -> &'static str {
 /// Video title as a filesystem-safe file stem.
 pub fn get_title(url: &str) -> Result<String, String> {
     check_url(url)?;
-    let output = Command::new("yt-dlp")
+    let output = yt_dlp()
         .arg("--get-title")
         .arg("--")
         .arg(url)
@@ -212,7 +240,7 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
         .collect();
     let out_template = output_dir.join(format!("{safe_stem}.%(ext)s"));
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = yt_dlp();
     cmd.arg("-x") // extract audio
         .arg("--audio-format").arg("mp3")
         .arg("--newline") // one progress line per update instead of \r spam
@@ -311,7 +339,7 @@ fn parse_search_output(stdout: &str) -> Vec<(String, String)> {
 /// Searches a platform for the query and returns (title, url) pairs.
 pub fn search(query: &str, engine: SearchEngine, max_results: usize) -> Result<Vec<(String, String)>, String> {
     let search_arg = format!("{}{}:{}", engine.prefix(), max_results, query);
-    let output = Command::new("yt-dlp")
+    let output = yt_dlp()
         .arg("--flat-playlist")
         .arg("--print")
         .arg("%(webpage_url)s|%(title)s")
