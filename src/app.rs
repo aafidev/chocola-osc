@@ -1971,14 +1971,14 @@ impl AppMonitor {
             ui.label(overline("VRCHAT VIDEO CACHE"));
             ui.add_space(8.0);
             let mut enabled = self.video_cache_settings.enabled;
-            if switch(ui, &mut enabled, "Save videos that play in VRChat").changed() {
+            if switch(ui, &mut enabled, "Cache videos that play in VRChat").changed() {
                 self.video_cache_settings.enabled = enabled;
                 self.video_cache_settings.save();
                 self.video_cache_usage = None;
             }
             ui.add_space(2.0);
             ui.label(label_dim(
-                "Keeps a copy of every video a world's player loads. VRChat still streams them; this is your own archive.",
+                "Videos you've watched before load straight from your PC, and new ones save in the background the first time they play.",
             ));
             if !enabled {
                 return;
@@ -1987,12 +1987,17 @@ impl AppMonitor {
             let yt_dlp = crate::ytdl::yt_dlp_path();
             ui.add_space(12.0);
 
-            // Status line: ready, or exactly what's missing.
+            // Status line: working, or exactly what's missing.
             ui.horizontal(|ui| {
-                let (color, text) = match (&folder, &yt_dlp) {
-                    (None, _) => (t().text_muted, "Pick a folder to save videos in."),
-                    (_, None) => (t().text_muted, "Needs yt-dlp: play any video in VRChat once (VRChat installs its own copy), or install yt-dlp."),
-                    _ => (t().accent, "Watching VRChat. New videos are saved as they start playing."),
+                use crate::video_cache::State;
+                let state = crate::video_cache::state();
+                let (color, text) = match (&folder, &state) {
+                    (None, _) => (t().text_muted, "Pick a folder to save videos in.".to_string()),
+                    (_, State::Error(e)) => (t().text_muted, e.clone()),
+                    (_, State::WaitingForVrchat) => (t().text_muted, "Start VRChat once so it sets up its video tools; Chocola hooks in by itself.".to_string()),
+                    (_, State::Off) => (t().text_muted, "Starting…".to_string()),
+                    (_, State::Active) if yt_dlp.is_none() => (t().text_muted, "Needs yt-dlp to save new videos.".to_string()),
+                    (_, State::Active) => (t().accent, "Active. VRChat checks here before streaming a video.".to_string()),
                 };
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.0, color);
@@ -2047,6 +2052,7 @@ impl AppMonitor {
                         let (icon, color, url, note, file) = match ev {
                             Event::Queued { url } => ("\u{F01DA}", t().text_dim, url, "saving…".to_string(), None),
                             Event::Cached { url, path } => ("\u{F05E0}", t().accent, url, "saved · click to play".to_string(), Some(path)),
+                            Event::Served { url, path } => ("\u{F040A}", t().accent_light, url, "played from your PC".to_string(), Some(path)),
                             Event::Failed { url, reason } => ("\u{F0159}", t().text_muted, url, reason.clone(), None),
                         };
                         ui.horizontal(|ui| {

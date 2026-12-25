@@ -1,42 +1,59 @@
-//! Saves a copy of every video VRChat's world players load (USharpVideo,
-//! VideoTXL, ProTV, PyPyDance, …) through yt-dlp. VRChat itself still streams
-//! them; this is a personal archive of what you watched. VRChat's video
-//! player logs every URL it resolves to its output log; this tails the newest
-//! log for that one line and queues a background download the first time
-//! each URL is seen this run (skipping anything already on disk).
+//! VRChat video cache. With it on, VRChat plays videos you've watched before
+//! straight from your PC, and every new one is saved in the background the
+//! first time it plays.
 //!
-//! Works with one switch: it saves to `Videos\VRChat Video Cache` unless the
-//! user picks another folder, and uses VRChat's own yt-dlp when there isn't
-//! one on PATH. Off by default; the watcher idles until enabled.
+//! How (the VRCVideoCacher approach): VRChat resolves every world video by
+//! running `LocalLow\VRChat\VRChat\Tools\yt-dlp.exe --get-url <url>` and
+//! playing whatever URL it prints. Chocola keeps VRChat's real yt-dlp as
+//! `yt-dlp.real.exe` and puts a copy of itself in its place. Started under that
+//! name, Chocola runs [`run_stub`] instead of the app: it asks the running
+//! Chocola (a localhost-only server on [`PORT`]) whether the video is cached.
+//! If so it prints a `http://localhost:PORT/v/<file>` URL that the same server
+//! streams (with byte ranges, so seeking works). Otherwise, or when Chocola
+//! isn't running, it hands the exact same arguments to the real yt-dlp, so
+//! videos keep working with or without Chocola. A miss also queues a
+//! background download into the cache folder.
+//!
+//! VRChat sometimes replaces yt-dlp.exe with a newer one; the patch loop
+//! notices within seconds, keeps the new one as the real copy, and puts the
+//! stub back. Turning the cache off puts VRChat's yt-dlp back.
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-/// Shared with the UI: flips the watcher on/off without restarting it.
+/// Local server for the stub and for VRChat's player. Bound to 127.0.0.1.
+pub const PORT: u16 = 9697;
+/// VRChat's own yt-dlp, kept next to the stub.
+const REAL_YTDLP: &str = "yt-dlp.real.exe";
+/// Present in every Chocola build (it's the needle `is_chocola` searches
+/// for), never in yt-dlp: tells our stub apart from VRChat's real tool.
+const STUB_MARKER: &[u8] = b"chocola-vrchat-ytdlp-stub/1";
+/// Only our stub sends this. Browsers can't add custom headers to a
+/// cross-site request without a CORS preflight, which this server never
+/// answers, so web pages can't drive `/resolve`.
+const STUB_HEADER: &str = "x-chocola-stub";
+
+/// Shared with the UI: flips caching on/off without restarting anything.
 pub fn enabled_flag() -> &'static AtomicBool {
     static FLAG: AtomicBool = AtomicBool::new(false);
     &FLAG
 }
 
 /// Persisted like the downloader's settings, in `%APPDATA%\Chocola\video_cache.json`.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub enabled: bool,
     pub cache_dir: String,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { enabled: false, cache_dir: String::new() }
-    }
 }
 
 impl Settings {
@@ -74,162 +91,463 @@ impl Settings {
     }
 }
 
-/// Live state of the cache, streamed to the UI thread for a short feed.
+/// Live activity, streamed to the UI thread for a short feed.
 #[derive(Clone, Debug)]
 pub enum Event {
     Queued { url: String },
     Cached { url: String, path: PathBuf },
+    /// VRChat was handed the cached copy.
+    Served { url: String, path: PathBuf },
     Failed { url: String, reason: String },
 }
 
-/// Starts the watcher thread. Call once at startup; it idles until
-/// `Settings.enabled` (read fresh from disk each tick) is true.
+/// Whether VRChat is hooked up, for the UI.
+#[derive(Clone, PartialEq, Debug)]
+pub enum State {
+    Off,
+    /// No `Tools\yt-dlp.exe` yet: VRChat creates it the first time it runs.
+    WaitingForVrchat,
+    Active,
+    Error(String),
+}
+
+static STATE: Mutex<State> = Mutex::new(State::Off);
+
+pub fn state() -> State {
+    STATE.lock().map(|s| s.clone()).unwrap_or(State::Off)
+}
+
+fn set_state(s: State) {
+    if let Ok(mut cur) = STATE.lock() {
+        *cur = s;
+    }
+}
+
+/// Starts the patch loop (and, once caching is on, the local server). Call
+/// once at startup.
 pub fn spawn(event_tx: Sender<Event>) {
     std::thread::Builder::new()
         .name("chocola-video-cache".into())
         .spawn(move || {
-            let mut seen_this_run: HashSet<String> = HashSet::new();
-            let mut cur_log: Option<PathBuf> = None;
-            let mut pos: u64 = 0;
+            let mut server_up = false;
             loop {
-                std::thread::sleep(Duration::from_secs(2));
-                if !enabled_flag().load(Ordering::Relaxed) {
-                    continue;
-                }
-                let Some(dir) = vrchat_dir() else { continue };
-                let Some(log) = latest_log(&dir) else { continue };
-                if cur_log.as_deref() != Some(log.as_path()) {
-                    // New session's log: start from its current end so a
-                    // long-running world doesn't get re-downloaded in bulk
-                    // the moment caching is switched on.
-                    cur_log = Some(log.clone());
-                    pos = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-                }
-                let Ok(mut file) = std::fs::File::open(&log) else { continue };
-                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                if len < pos {
-                    pos = 0; // log rotated/truncated under us
-                }
-                if file.seek(SeekFrom::Start(pos)).is_err() {
-                    continue;
-                }
-                let mut buf = Vec::new();
-                if file.read_to_end(&mut buf).is_err() {
-                    continue;
-                }
-                pos = len;
-                for line in String::from_utf8_lossy(&buf).lines() {
-                    if let Some(url) = extract_video_url(line) {
-                        if seen_this_run.insert(url.clone()) {
-                            queue_download(url, event_tx.clone());
+                if enabled_flag().load(Ordering::Relaxed) {
+                    if !server_up {
+                        match TcpListener::bind(("127.0.0.1", PORT)) {
+                            Ok(listener) => {
+                                let tx = event_tx.clone();
+                                std::thread::spawn(move || serve(listener, tx));
+                                server_up = true;
+                            }
+                            Err(e) => set_state(State::Error(format!("Port {PORT} is busy ({e}). Is another video cacher running?"))),
                         }
                     }
+                    if server_up {
+                        set_state(match patch() {
+                            Ok(true) => State::Active,
+                            Ok(false) => State::WaitingForVrchat,
+                            Err(e) => State::Error(e),
+                        });
+                    }
+                } else {
+                    // Also covers a hook left from an earlier run (cheap
+                    // once restored: there's no real copy to move back).
+                    if let Err(e) = restore() {
+                        eprintln!("[VideoCache] Couldn't restore VRChat's yt-dlp yet: {e}");
+                    }
+                    set_state(State::Off);
                 }
+                std::thread::sleep(Duration::from_secs(3));
             }
         })
         .ok();
 }
 
-/// `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`, where every build of
-/// VRChat writes its session logs (and keeps its `Tools\yt-dlp.exe`).
+/// `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat`, where VRChat keeps its
+/// logs and `Tools\yt-dlp.exe`.
 pub fn vrchat_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?; // …\AppData\Roaming
-    let appdata_root = Path::new(&appdata).parent()?.to_path_buf(); // …\AppData
-    Some(appdata_root.join("LocalLow").join("VRChat").join("VRChat"))
+    Some(Path::new(&appdata).parent()?.join("LocalLow").join("VRChat").join("VRChat"))
 }
 
-/// Most recently modified `output_log_*.txt` — the current session's.
-fn latest_log(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("output_log_") && n.ends_with(".txt"))
-                .unwrap_or(false)
-        })
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+fn tools_dir() -> Option<PathBuf> {
+    Some(vrchat_dir()?.join("Tools"))
 }
 
-/// VRChat's own video player logs every URL it resolves as:
-/// `… Log        -  [Video Playback] Attempting to resolve URL 'https://…'`
-/// — the same line VRCX and other companion tools key off.
-const URL_MARKER: &str = "[Video Playback] Attempting to resolve URL '";
-
-fn extract_video_url(line: &str) -> Option<String> {
-    let i = line.find(URL_MARKER)? + URL_MARKER.len();
-    let rest = &line[i..];
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
+/// VRChat's real yt-dlp, wherever it is right now (never our stub).
+pub fn vrchat_ytdlp() -> Option<PathBuf> {
+    let tools = tools_dir()?;
+    let real = tools.join(REAL_YTDLP);
+    if real.is_file() {
+        return Some(real);
+    }
+    let plain = tools.join("yt-dlp.exe");
+    plain.is_file().then_some(plain)
 }
 
-/// Deterministic short key for a URL, used as the cached file's stem so the
-/// same video is never downloaded twice (even across restarts).
+fn is_chocola(bytes: &[u8]) -> bool {
+    bytes.windows(STUB_MARKER.len()).any(|w| w == STUB_MARKER)
+}
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// (len, mtime) of the stub last confirmed current, so the 3-second loop
+/// only re-reads `yt-dlp.exe` when something replaced it.
+static VERIFIED: Mutex<Option<(u64, SystemTime)>> = Mutex::new(None);
+
+fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Makes `Tools\yt-dlp.exe` this Chocola, keeping VRChat's own as
+/// `yt-dlp.real.exe`. Ok(false) when VRChat hasn't set up its tools yet.
+fn patch() -> Result<bool, String> {
+    let Some(tools) = tools_dir() else { return Ok(false) };
+    let target = tools.join("yt-dlp.exe");
+    let real = tools.join(REAL_YTDLP);
+    if stamp(&target).is_some() && stamp(&target) == *VERIFIED.lock().map_err(|_| "lock")? {
+        return Ok(true);
+    }
+    let me = std::env::current_exe().map_err(|e| format!("Couldn't find Chocola's own path: {e}"))?;
+    let mine = std::fs::read(&me).map_err(|e| format!("Couldn't read Chocola.exe: {e}"))?;
+    if target.is_file() {
+        let current = std::fs::read(&target).map_err(|e| format!("Couldn't read VRChat's yt-dlp: {e}"))?;
+        if is_chocola(&current) {
+            if content_hash(&current) == content_hash(&mine) {
+                *VERIFIED.lock().map_err(|_| "lock")? = stamp(&target);
+                return Ok(true);
+            }
+            // An older Chocola: replaced below.
+        } else {
+            // VRChat's yt-dlp, new or just updated by VRChat: it becomes the real one.
+            std::fs::rename(&target, &real).map_err(|e| format!("Couldn't set VRChat's yt-dlp aside: {e}"))?;
+        }
+    }
+    if !real.is_file() {
+        return Ok(false);
+    }
+    let tmp = tools.join("yt-dlp.chocola.tmp");
+    std::fs::write(&tmp, &mine).map_err(|e| format!("Couldn't write the video hook: {e}"))?;
+    // Fails while VRChat is running the old file; the next tick retries.
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("VRChat is using its video tool; retrying ({e})")
+    })?;
+    *VERIFIED.lock().map_err(|_| "lock")? = stamp(&target);
+    Ok(true)
+}
+
+/// Puts VRChat's real yt-dlp back as `yt-dlp.exe`.
+fn restore() -> Result<(), String> {
+    let Some(tools) = tools_dir() else { return Ok(()) };
+    let target = tools.join("yt-dlp.exe");
+    let real = tools.join(REAL_YTDLP);
+    if !real.is_file() {
+        return Ok(());
+    }
+    let ours = match std::fs::read(&target) {
+        Ok(b) => is_chocola(&b),
+        Err(_) => true, // missing: just move the real one back
+    };
+    if ours {
+        std::fs::rename(&real, &target).map_err(|e| e.to_string())?;
+    }
+    *VERIFIED.lock().map_err(|_| "lock")? = None;
+    Ok(())
+}
+
+// ── Stub side (this exe started as VRChat's yt-dlp.exe) ─────────────────────
+
+/// True when this process is the stub VRChat started as `yt-dlp.exe`.
+pub fn is_stub() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case("yt-dlp.exe")))
+        .unwrap_or(false)
+}
+
+/// The whole stub: serve from the cache if Chocola has the video, else run
+/// VRChat's real yt-dlp with the same arguments. Returns the exit code.
+pub fn run_stub() -> i32 {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let url = args.iter().filter_map(|a| a.to_str()).find(|a| {
+        let l = a.to_ascii_lowercase();
+        l.starts_with("http://") || l.starts_with("https://")
+    });
+    // Only URL lookups (what VRChat does); anything that writes files goes
+    // straight to the real tool.
+    let lookup = !args.iter().filter_map(|a| a.to_str()).any(|a| a == "-o" || a.starts_with("--output"));
+    if let (Some(url), true) = (url, lookup) {
+        if let Some(local) = ask_chocola(url) {
+            println!("{local}");
+            return 0;
+        }
+    }
+    let Some(real) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join(REAL_YTDLP))) else { return 1 };
+    match std::process::Command::new(&real).args(&args).status() {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("ERROR: [Chocola] couldn't start VRChat's yt-dlp ({}): {e}", real.display());
+            1
+        }
+    }
+}
+
+/// The cached URL from the running Chocola, or None (not cached, caching
+/// off, or Chocola not running).
+fn ask_chocola(url: &str) -> Option<String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], PORT));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    let req = format!(
+        "POST /resolve HTTP/1.1\r\nHost: 127.0.0.1\r\n{STUB_HEADER}: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{url}",
+        url.len()
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut resp = Vec::new();
+    s.take(64 * 1024).read_to_end(&mut resp).ok()?;
+    let resp = String::from_utf8(resp).ok()?;
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    let body = body.trim();
+    (head.starts_with("HTTP/1.1 200") && body.starts_with(&format!("http://localhost:{PORT}/v/"))).then(|| body.to_string())
+}
+
+// ── Server side (the running app) ───────────────────────────────────────────
+
+fn serve(listener: TcpListener, tx: Sender<Event>) {
+    for stream in listener.incoming().flatten() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = handle(stream, &tx);
+        });
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+fn read_request(s: &mut TcpStream) -> Option<Request> {
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() > 16 * 1024 || s.read(&mut byte).ok()? == 0 {
+            return None;
+        }
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8(buf).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    if len > 8 * 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).ok()?;
+    Some(Request { method, path, headers, body: String::from_utf8(body).ok()? })
+}
+
+fn respond(s: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    write!(s, "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+fn handle(mut s: TcpStream, tx: &Sender<Event>) -> std::io::Result<()> {
+    let Some(req) = read_request(&mut s) else { return respond(&mut s, "400 Bad Request", "") };
+    let dir = Settings::load().folder();
+    match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/resolve") if req.header(STUB_HEADER).is_some() => {
+            let url = req.body.trim().to_string();
+            let (Some(dir), true) = (dir, enabled_flag().load(Ordering::Relaxed)) else {
+                return respond(&mut s, "204 No Content", "");
+            };
+            if crate::ytdl::check_url(&url).is_err() {
+                return respond(&mut s, "204 No Content", "");
+            }
+            if let Some(path) = find_cached(&dir, &cache_key(&url)) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                let _ = tx.send(Event::Served { url, path });
+                return respond(&mut s, "200 OK", &format!("http://localhost:{PORT}/v/{name}"));
+            }
+            queue_download(url, dir, tx.clone());
+            respond(&mut s, "204 No Content", "")
+        }
+        ("GET" | "HEAD", path) if path.starts_with("/v/") => {
+            let name = &path[3..];
+            match dir.filter(|_| safe_name(name)).map(|d| d.join(name)).filter(|p| p.is_file()) {
+                Some(file) => send_file(&mut s, &file, req.method == "HEAD", req.header("range")),
+                None => respond(&mut s, "404 Not Found", ""),
+            }
+        }
+        _ => respond(&mut s, "404 Not Found", ""),
+    }
+}
+
+/// `<key>.<mp4|webm|mkv>` with a key made of [A-Za-z0-9_-]: nothing that
+/// can leave the cache folder.
+fn safe_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    !stem.is_empty()
+        && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && matches!(ext, "mp4" | "webm" | "mkv")
+}
+
+/// Inclusive byte range for a `Range` header, or Err for an unsatisfiable one.
+fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else { return Ok(None) };
+    let spec = spec.split(',').next().unwrap_or("").trim(); // first range only
+    let (a, b) = spec.split_once('-').ok_or(())?;
+    let range = match (a.trim(), b.trim()) {
+        ("", n) => {
+            let n: u64 = n.parse().map_err(|_| ())?;
+            (len.saturating_sub(n), len.checked_sub(1).ok_or(())?)
+        }
+        (a, "") => (a.parse().map_err(|_| ())?, len.checked_sub(1).ok_or(())?),
+        (a, b) => (a.parse().map_err(|_| ())?, b.parse::<u64>().map_err(|_| ())?.min(len.saturating_sub(1))),
+    };
+    if range.0 > range.1 || range.0 >= len {
+        return Err(());
+    }
+    Ok(Some(range))
+}
+
+fn send_file(s: &mut TcpStream, path: &Path, head_only: bool, range: Option<&str>) -> std::io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mime = match path.extension().and_then(|e| e.to_str()) {
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        _ => "video/mp4",
+    };
+    let (status, start, end) = match parse_range(range, len) {
+        Ok(Some((a, b))) => ("206 Partial Content", a, b),
+        Ok(None) => ("200 OK", 0, len.saturating_sub(1)),
+        Err(()) => {
+            return write!(s, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    };
+    let count = if len == 0 { 0 } else { end - start + 1 };
+    write!(s, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\n")?;
+    if status.starts_with("206") {
+        write!(s, "Content-Range: bytes {start}-{end}/{len}\r\n")?;
+    }
+    write!(s, "Connection: close\r\n\r\n")?;
+    if !head_only {
+        file.seek(SeekFrom::Start(start))?;
+        std::io::copy(&mut file.take(count), s)?;
+    }
+    Ok(())
+}
+
+/// The 11-character id of a YouTube watch/short/live/embed/youtu.be link,
+/// so the same video shares one cache file whatever the link looks like.
+fn youtube_id(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").or_else(|| host.strip_prefix("m.")).or_else(|| host.strip_prefix("music.")).unwrap_or(&host);
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let id = match host {
+        "youtu.be" => path.split('/').next()?.to_string(),
+        "youtube.com" => match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["watch", ..] => query.split('&').find_map(|kv| kv.strip_prefix("v="))?.to_string(),
+            ["shorts" | "live" | "embed", id, ..] => id.to_string(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let id: String = id.split(['#', '&']).next()?.to_string();
+    (id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(id)
+}
+
+/// Stable file stem for a URL: `yt-<id>` for YouTube, else a URL hash.
 fn cache_key(url: &str) -> String {
+    if let Some(id) = youtube_id(url) {
+        return format!("yt-{id}");
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut h);
     format!("{:016x}", h.finish())
 }
 
-/// Any file already on disk whose stem is this key.
+/// A finished cache file for this key (yt-dlp's `.part`/`.f137.mp4`/`.temp`
+/// working files have other stems, so they never match).
 fn find_cached(dir: &Path, key: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
-        p.file_stem().and_then(|s| s.to_str()).map(|s| s == key).unwrap_or(false)
-    })
+    ["mp4", "webm", "mkv"].iter().map(|ext| dir.join(format!("{key}.{ext}"))).find(|p| p.is_file())
 }
 
-fn queue_download(url: String, tx: Sender<Event>) {
+/// Keys being downloaded right now, so repeat plays don't start a second copy.
+static IN_FLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn queue_download(url: String, dir: PathBuf, tx: Sender<Event>) {
+    let key = cache_key(&url);
+    {
+        let Ok(mut set) = IN_FLIGHT.lock() else { return };
+        if !set.get_or_insert_with(HashSet::new).insert(key.clone()) {
+            return;
+        }
+    }
     std::thread::Builder::new()
         .name("chocola-video-cache-dl".into())
         .spawn(move || {
-            if let Err(e) = crate::ytdl::check_url(&url) {
-                let _ = tx.send(Event::Failed { url, reason: e });
-                return;
-            }
-            let settings = Settings::load();
-            let Some(dir) = settings.folder() else { return }; // no user profile: nowhere to save
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                let _ = tx.send(Event::Failed { url, reason: e.to_string() });
-                return;
-            }
-            let key = cache_key(&url);
-            if find_cached(&dir, &key).is_some() {
-                return; // already cached from this or a previous session
-            }
             let _ = tx.send(Event::Queued { url: url.clone() });
-
-            let out_template = dir.join(format!("{key}.%(ext)s"));
-            let mut cmd = crate::ytdl::yt_dlp();
-            // Best quality needs ffmpeg to merge video + audio; without it,
-            // take the best single file that already has both.
-            if crate::ytdl::has_ffmpeg() {
-                cmd.arg("-f").arg("bv*+ba/b").arg("--merge-output-format").arg("mp4");
-            } else {
-                cmd.arg("-f").arg("b[ext=mp4]/b");
+            let result = download(&url, &dir, &key);
+            if let Ok(mut set) = IN_FLIGHT.lock() {
+                set.get_or_insert_with(HashSet::new).remove(&key);
             }
-            cmd.arg("--no-playlist")
-                .arg("-o").arg(&out_template);
-            if Path::new("cookies.txt").exists() {
-                cmd.arg("--cookies").arg("cookies.txt");
-            }
-            cmd.arg("--").arg(&url);
-
-            match cmd.output() {
-                Ok(o) if o.status.success() => {
-                    let path = find_cached(&dir, &key).unwrap_or(out_template);
-                    let _ = tx.send(Event::Cached { url, path });
-                }
-                Ok(o) => {
-                    let _ = tx.send(Event::Failed { url, reason: crate::ytdl::first_line(&o.stderr) });
-                }
-                Err(e) => {
-                    let _ = tx.send(Event::Failed { url, reason: e.to_string() });
-                }
-            }
+            let _ = tx.send(match result {
+                Ok(path) => Event::Cached { url, path },
+                Err(reason) => Event::Failed { url, reason },
+            });
         })
         .ok();
+}
+
+fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut cmd = crate::ytdl::yt_dlp();
+    // H.264 MP4 plays in both of VRChat's players (AVPro and Unity's).
+    // Merging separate video + audio needs ffmpeg; without it, take the best
+    // single MP4 that already has both.
+    if crate::ytdl::has_ffmpeg() {
+        cmd.arg("-f").arg("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]").arg("--merge-output-format").arg("mp4");
+    } else {
+        cmd.arg("-f").arg("b[ext=mp4]/b");
+    }
+    cmd.arg("--no-playlist").arg("-o").arg(dir.join(format!("{key}.%(ext)s")));
+    if Path::new("cookies.txt").exists() {
+        cmd.arg("--cookies").arg("cookies.txt");
+    }
+    cmd.arg("--").arg(url);
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("Couldn't start yt-dlp: {e}"))?;
+    if !out.status.success() {
+        return Err(crate::ytdl::first_line(&out.stderr));
+    }
+    find_cached(dir, key).ok_or_else(|| "yt-dlp finished but saved no playable file.".to_string())
 }
 
 /// (file count, total bytes) of the cache folder, for the UI.
@@ -248,19 +566,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn video_urls_are_extracted_from_the_log_line() {
-        let line = "2024.01.01 12:00:00 Log        -  [Video Playback] Attempting to resolve URL 'https://youtu.be/dQw4w9WgXcQ'";
-        assert_eq!(extract_video_url(line), Some("https://youtu.be/dQw4w9WgXcQ".to_string()));
-        assert_eq!(extract_video_url("2024.01.01 12:00:00 Log  -  unrelated line"), None);
+    fn youtube_links_share_one_key() {
+        let k = cache_key("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(k, "yt-dQw4w9WgXcQ");
+        for u in [
+            "https://youtu.be/dQw4w9WgXcQ?t=42",
+            "https://youtube.com/watch?feature=share&v=dQw4w9WgXcQ&t=1",
+            "https://m.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ#x",
+        ] {
+            assert_eq!(cache_key(u), k, "{u}");
+        }
+        assert_ne!(cache_key("https://example.com/a.mp4"), cache_key("https://example.com/b.mp4"));
+        assert_eq!(youtube_id("https://youtube.com/watch?v=short"), None);
+        assert_eq!(youtube_id("https://evil.com/watch?v=dQw4w9WgXcQ"), None);
     }
 
     #[test]
-    fn cache_keys_are_stable_and_distinct() {
-        let a = cache_key("https://youtu.be/one");
-        let b = cache_key("https://youtu.be/one");
-        let c = cache_key("https://youtu.be/two");
-        assert_eq!(a, b);
-        assert_ne!(a, c);
+    fn served_names_cannot_escape_the_folder() {
+        assert!(safe_name("yt-dQw4w9WgXcQ.mp4"));
+        assert!(safe_name("74e162c4771d9cd4.webm"));
+        for bad in ["../x.mp4", "a/b.mp4", "..\\x.mp4", "x.exe", ".mp4", "x.mp4.part", "%2e%2e.mp4"] {
+            assert!(!safe_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ranges_parse() {
+        assert_eq!(parse_range(None, 100), Ok(None));
+        assert_eq!(parse_range(Some("bytes=0-"), 100), Ok(Some((0, 99))));
+        assert_eq!(parse_range(Some("bytes=10-19"), 100), Ok(Some((10, 19))));
+        assert_eq!(parse_range(Some("bytes=90-500"), 100), Ok(Some((90, 99))));
+        assert_eq!(parse_range(Some("bytes=-10"), 100), Ok(Some((90, 99))));
+        assert_eq!(parse_range(Some("bytes=100-"), 100), Err(()));
+        assert_eq!(parse_range(Some("bytes=5-2"), 100), Err(()));
+        assert_eq!(parse_range(Some("bytes=x-"), 100), Err(()));
+    }
+
+    #[test]
+    fn stub_marker_is_in_this_binary() {
+        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert!(is_chocola(&me));
+        assert!(!is_chocola(b"yt-dlp PyInstaller bootloader"));
     }
 
     #[test]

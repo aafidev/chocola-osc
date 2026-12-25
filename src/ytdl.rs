@@ -23,13 +23,9 @@ fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// The yt-dlp to run: the user's own on `PATH`, else the copy VRChat keeps
-/// for its video players (there once VRChat has played any video). None
-/// when neither exists.
+/// for its video players (there once VRChat has run). None when neither exists.
 pub fn yt_dlp_path() -> Option<PathBuf> {
-    on_path("yt-dlp.exe").or_else(|| {
-        let vrchat = crate::video_cache::vrchat_dir()?.join("Tools").join("yt-dlp.exe");
-        vrchat.is_file().then_some(vrchat)
-    })
+    on_path("yt-dlp.exe").or_else(crate::video_cache::vrchat_ytdlp)
 }
 
 /// Whether ffmpeg is available (lets yt-dlp merge separate video + audio).

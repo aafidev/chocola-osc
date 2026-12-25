@@ -39,6 +39,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    // Started by VRChat as its yt-dlp.exe (see `video_cache`): resolve the
+    // video and exit, before anything app-related runs.
+    if video_cache::is_stub() {
+        std::process::exit(video_cache::run_stub());
+    }
+
     // One Chocola at a time: a second launch just brings the first forward.
     if win_util::another_instance_running() {
         win_util::focus_other_instance();

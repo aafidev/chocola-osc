@@ -32,7 +32,7 @@ Smaller things:
 
 - Weather in the chatbox.
 - An audio downloader for anything yt-dlp supports, with optional progress in the chatbox.
-- A VRChat video archive: flip one switch on the Downloader page and Chocola saves a copy of every video a world plays, into `Videos\VRChat Video Cache`. VRChat still streams them as usual; this is your own copy.
+- A VRChat video cache: flip one switch on the Downloader page. Videos you've watched before then load straight from your PC instead of streaming, and new ones save to `Videos\VRChat Video Cache` the first time they play. It works like [VRCVideoCacher](https://github.com/EllyVR/VRCVideoCacher): Chocola stands in for VRChat's `yt-dlp.exe` and keeps the real one next to it. Videos still play normally when Chocola is closed, and turning the switch off puts VRChat's file back.
 - VR battery levels sent to Home Assistant, with two blueprints (stop charging when full, charge after a session). Settings → Home Assistant.
 - Nine themes. Switching between them fades instead of snapping.
 - Fonts that cover Japanese, Chinese, Korean, Thai and emoji.
@@ -61,7 +61,7 @@ Some features need something extra:
 | Spotify control | Your own Spotify app (see below) |
 | Weather | A free [OpenWeatherMap](https://openweathermap.org/api) key |
 | Audio downloads | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on `PATH` |
-| Video archive | Nothing extra: it uses VRChat's own yt-dlp if you don't have one. ffmpeg on `PATH` gets you full-quality YouTube |
+| Video cache | Nothing extra: it uses VRChat's own yt-dlp. ffmpeg on `PATH` gets you full-quality YouTube |
 | VR batteries in Home Assistant | A Home Assistant URL and long-lived access token |
 
 ## Setup
@@ -93,7 +93,7 @@ Paste your OpenWeatherMap key on the Settings page under Weather. Chocola looks 
 
 ## Privacy
 
-Keys and logins are encrypted with Windows DPAPI in `%APPDATA%\Chocola\secrets.dpapi`, so only your Windows account can read them. There's no telemetry. Chocola talks to VRChat, Spotify, Discord (over a local pipe), OpenWeatherMap, an IP location lookup, and GitHub to check for updates and download shader packages. It only contacts Home Assistant if you set that up. Updates and shader packages are signature-checked before anything is installed, and an unsigned release is never installed.
+Keys and logins are encrypted with Windows DPAPI in `%APPDATA%\Chocola\secrets.dpapi`, so only your Windows account can read them. There's no telemetry. Chocola talks to VRChat, Spotify, Discord (over a local pipe), OpenWeatherMap, an IP location lookup, and GitHub to check for updates and download shader packages. The video cache serves files to VRChat from `localhost` only. It only contacts Home Assistant if you set that up. Updates and shader packages are signature-checked before anything is installed, and an unsigned release is never installed.
 
 ## Building
 
