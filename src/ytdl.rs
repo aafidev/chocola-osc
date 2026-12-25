@@ -95,7 +95,7 @@ impl SearchEngine {
 
 /// Only http(s) URLs go to yt-dlp; anything else (e.g. a value starting with
 /// `-`) could be read as an option.
-fn check_url(url: &str) -> Result<(), String> {
+pub(crate) fn check_url(url: &str) -> Result<(), String> {
     let lower = url.trim().to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
         Ok(())
@@ -161,7 +161,7 @@ pub fn get_title(url: &str) -> Result<String, String> {
 }
 
 /// First non-empty stderr line, trimmed — that's yt-dlp's actual error.
-fn first_line(stderr: &[u8]) -> String {
+pub(crate) fn first_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
         .rev()

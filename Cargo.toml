@@ -1,6 +1,6 @@
 [package]
 name = "Chocola"
-version = "0.4.10"
+version = "0.4.15"
 edition = "2021"
 license = "MIT"
 authors = ["Aayuri"]
@@ -61,6 +61,18 @@ openvr = { git = "https://github.com/rust-openvr/rust-openvr", rev = "a1f2f72fa8
 openvr_sys = "2.1.4"
 ab_glyph = "0.2"
 minisign-verify = "0.3"
+# Home Assistant websocket (installs Chocola's blueprints).
+tungstenite = { version = "0.24", features = ["native-tls"] }
+# Dev-only (see [features]): hashes the VRChat account id for the dev allowlist.
+sha2 = { version = "0.10", optional = true }
+
+[features]
+default = []
+# Developer build: hidden Developer page (Ctrl+Shift+D) and dev-only tools such
+# as the VR battery -> Home Assistant bridge. Unlocks only for VRChat accounts
+# whose hashed id is in CHOCOLA_DEV_ALLOW at build time (set locally, never
+# committed). Public builds and the MSI never enable this.
+dev = ["dep:sha2"]
 
 [build-dependencies]
 winres = "0.1.12"

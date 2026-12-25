@@ -103,7 +103,16 @@ fn lookup(app: &str, title: &str, artist: &str, hint_s: f64) -> Option<Found> {
     // Plain music apps (and browser songs not found above): catalogues.
     let mut more = deezer(&c, title, artist).unwrap_or_default();
     more.extend(itunes(&c, title, artist).unwrap_or_default());
-    best(title, artist, hint_s, &more)
+    more.extend(bandcamp(&c, title, artist).unwrap_or_default());
+    if let Some(best) = best(title, artist, hint_s, &more) {
+        return Some(best);
+    }
+    // Last resort, hit only when every catalogue above missed: MusicBrainz's
+    // open community database, which covers underground/niche artists
+    // (hyperpop, doujin, netlabel…) that commercial catalogues don't list.
+    // Kept out of the main chain because it needs its own strict 1 req/s
+    // client identified by a real contact UA, not the browser spoof above.
+    musicbrainz(title, artist, hint_s)
 }
 
 /// A search result's own title and uploader, for matching.
@@ -395,6 +404,91 @@ fn itunes(c: &reqwest::blocking::Client, title: &str, artist: &str) -> Option<Ve
     )
 }
 
+/// Bandcamp's undocumented-but-stable autocomplete endpoint (what the
+/// official apps use; no key, no HTML scraping). Covers independent/netlabel
+/// artists that never reach Deezer or Apple Music. No duration is returned,
+/// so matches here lean on title + uploader agreement instead of length.
+fn bandcamp(c: &reqwest::blocking::Client, title: &str, artist: &str) -> Option<Vec<(Cand, Found)>> {
+    let v: Value = c
+        .get("https://bandcamp.com/api/fuzzysearch/2/app_autocomplete")
+        .query(&[("q", query(title, artist).as_str()), ("param_with_locations", "true")])
+        .send()
+        .ok()?
+        .json()
+        .ok()?;
+    let results = v["results"].as_array()?;
+    Some(
+        results
+            .iter()
+            .filter(|r| r["type"].as_str() == Some("t")) // tracks only
+            .filter_map(|r| {
+                let name = r["name"].as_str()?.to_string();
+                let band = r["band_name"].as_str().unwrap_or_default().to_string();
+                let page_url = bandcamp_item_url(r["url"].as_str()?)?;
+                Some((
+                    Cand { title: name, artist: band },
+                    Found { duration_s: 0.0, art_url: None, page_url: Some(page_url), service: "Bandcamp" },
+                ))
+            })
+            .take(8)
+            .collect(),
+    )
+}
+
+/// Bandcamp's `url` field is the artist page and the item page concatenated
+/// with no separator (both start with `https://`); split at the second one.
+fn bandcamp_item_url(concat: &str) -> Option<String> {
+    let tail = concat.get(8..)?; // skip the first "https://"
+    let pos = tail.find("https://")?;
+    Some(tail[pos..].to_string())
+}
+
+/// MusicBrainz: an open, community-maintained catalogue. The last resort —
+/// it's the one place small/underground/hyperpop releases that never got a
+/// commercial distribution deal reliably show up, but it needs its own
+/// honestly-identified client and a strict 1 request/second budget, so it's
+/// only queried once every catalogue above has already missed.
+fn musicbrainz(title: &str, artist: &str, hint_s: f64) -> Option<Found> {
+    let c = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent("Chocola/1.0 ( https://github.com/aayuri/SabiOSC )")
+        .build()
+        .ok()?;
+    let esc = |s: &str| s.replace('"', "'");
+    let q = if artist.trim().is_empty() {
+        format!("recording:\"{}\"", esc(title))
+    } else {
+        format!("recording:\"{}\" AND artist:\"{}\"", esc(title), esc(artist))
+    };
+    let v: Value = c
+        .get("https://musicbrainz.org/ws/2/recording")
+        .query(&[("query", q.as_str()), ("fmt", "json"), ("limit", "8")])
+        .send()
+        .ok()?
+        .json()
+        .ok()?;
+    let recs = v["recordings"].as_array()?;
+    let list: Vec<(Cand, Found)> = recs
+        .iter()
+        .filter_map(|r| {
+            let rtitle = r["title"].as_str()?.to_string();
+            let rartist = r["artist-credit"][0]["name"].as_str().unwrap_or_default().to_string();
+            let id = r["id"].as_str()?;
+            let dur = r["length"].as_f64().unwrap_or(0.0) / 1000.0;
+            Some((
+                Cand { title: rtitle, artist: rartist },
+                Found {
+                    duration_s: dur,
+                    art_url: None,
+                    page_url: Some(format!("https://musicbrainz.org/recording/{id}")),
+                    service: "MusicBrainz",
+                },
+            ))
+        })
+        .collect();
+    best(title, artist, hint_s, &list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +502,13 @@ mod tests {
         assert_eq!(parse_clock("2:04"), Some(124.0));
         assert_eq!(parse_clock("1:02:03"), Some(3723.0));
         assert_eq!(parse_clock("LIVE"), None);
+    }
+
+    #[test]
+    fn bandcamp_url_splits_at_the_second_https() {
+        let concat = "https://artist.bandcamp.comhttps://artist.bandcamp.com/track/song";
+        assert_eq!(bandcamp_item_url(concat), Some("https://artist.bandcamp.com/track/song".to_string()));
+        assert_eq!(bandcamp_item_url("https://only-one.example"), None);
     }
 
     #[test]

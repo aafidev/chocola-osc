@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Version is a placeholder: pack.ps1 passes the real one to `choco pack`. -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>chocola</id>
+    <version>0.0.0</version>
+    <title>Chocola</title>
+    <authors>Aayuri</authors>
+    <owners>Aayuri</owners>
+    <projectUrl>https://github.com/aafidev/chocola-osc</projectUrl>
+    <projectSourceUrl>https://github.com/aafidev/chocola-osc</projectSourceUrl>
+    <packageSourceUrl>https://github.com/aafidev/chocola-osc/tree/master/chocolatey</packageSourceUrl>
+    <bugTrackerUrl>https://github.com/aafidev/chocola-osc/issues</bugTrackerUrl>
+    <releaseNotes>https://github.com/aafidev/chocola-osc/releases</releaseNotes>
+    <iconUrl>https://raw.githubusercontent.com/aafidev/chocola-osc/master/chocola_icon.png</iconUrl>
+    <copyright>Copyright (c) Aayuri</copyright>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <tags>chocola vrchat osc steamvr discord spotify audio</tags>
+    <summary>VRChat companion app for Windows: music chatbox, Discord presence, audio-reactive shaders, friends, playspace.</summary>
+    <description><![CDATA[Chocola is a companion app for VRChat on Windows. It runs on the desktop and inside the SteamVR dashboard.
+
+Now playing (Spotify or whatever Windows is playing) in the VRChat chatbox and on a SteamVR overlay, Discord Rich Presence, audio-reactive avatar shaders over OSC, a friends page, playspace height mover, weather, and an audio downloader.
+
+Chocola also updates itself in-app. If it does, `choco upgrade chocola` simply reinstalls the same MSI later; settings in `%APPDATA%\Chocola` are kept either way.
+]]></description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

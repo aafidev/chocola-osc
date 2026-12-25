@@ -5,6 +5,7 @@ mod rspotify;
 mod ytdl;
 mod weather;
 mod media;
+mod video_cache;
 mod win_util;
 mod track_info;
 mod fonts;
@@ -26,6 +27,11 @@ mod utils {
 }
 
 mod loopback;
+mod ha_bridge;
+
+#[cfg(feature = "dev")]
+mod dev;
+mod updater;
 
 use eframe::egui;
 use ctrlc;
@@ -59,6 +65,10 @@ fn main() -> eframe::Result<()> {
     vr_overlay::spawn();
     // Desktop audio → OSC for the Perplexity shader Voice path.
     loopback::spawn();
+    // VR battery -> Home Assistant (idles unless turned on in Settings).
+    ha_bridge::spawn();
+    // Check GitHub for a newer signed release.
+    updater::spawn();
     // Webcam face tracking → OSC (idles until enabled in the UI).
 
     crate::console::step("loading the window icon");

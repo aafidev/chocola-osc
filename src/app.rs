@@ -18,6 +18,14 @@ use open;
 
 mod shader_audio;
 mod social;
+mod music_scene;
+
+/// Picking a theme cross-fades the whole UI into it instead of snapping.
+const THEME_FADE_SECS: f64 = 0.35;
+mod home_assistant;
+#[cfg(feature = "dev")]
+mod dev_page;
+mod updates;
 
 
 #[derive(PartialEq, Copy, Clone)]
@@ -49,6 +57,9 @@ pub enum MenuSection {
     Chatbox,
     Playspace,
     Settings,
+    /// Dev builds only (`--features dev`); hidden until signed in.
+    #[cfg(feature = "dev")]
+    Developer,
 }
 
 impl MenuSection {
@@ -66,6 +77,8 @@ impl MenuSection {
             MenuSection::Clock => "Clock",
             MenuSection::YtDl => "Downloader",
             MenuSection::Settings => "Settings",
+            #[cfg(feature = "dev")]
+            MenuSection::Developer => "Developer",
         }
     }
 
@@ -83,6 +96,8 @@ impl MenuSection {
             MenuSection::Clock => "󰥔",
             MenuSection::YtDl => "󰇚",
             MenuSection::Settings => "󰒓",
+            #[cfg(feature = "dev")]
+            MenuSection::Developer => "󰅩",
         }
     }
 }
@@ -238,6 +253,11 @@ pub struct AppMonitor {
     pub dl_settings: crate::ytdl::Settings,
     pub yt_search_engine: crate::ytdl::SearchEngine,
 
+    pub video_cache_settings: crate::video_cache::Settings,
+    video_cache_receiver: std::sync::mpsc::Receiver<crate::video_cache::Event>,
+    /// Recent cache activity, newest first, capped for display.
+    pub video_cache_log: Vec<crate::video_cache::Event>,
+
     pub yt_search_query: String,
     pub yt_search_results: Vec<YouTubeVideo>,
     pub yt_search_status: String,
@@ -260,6 +280,8 @@ pub struct AppMonitor {
 
     fonts_loaded: bool,
     theme_id: ThemeId,
+    /// Colours shown when the current theme fade began, and its start time.
+    theme_fade: Option<(Theme, f64)>,
     chocola_avatar: Option<egui::TextureHandle>,
 
     // VRChat world + instance (parsed from log)
@@ -328,7 +350,7 @@ pub struct AppMonitor {
     cover_pending: std::collections::HashSet<String>,
     now_art: Option<NowArt>,
     now_art_requested: String,
-    vis_peaks: [f32; 32],
+    scene: music_scene::Scene,
     playlists_loaded: bool,
     /// Progress-bar drag in progress (0..1).
     seek_drag: Option<f32>,
@@ -389,8 +411,9 @@ fn fmt_ms(ms: u64) -> String {
 thread_local! {
     static CURRENT_THEME: std::cell::Cell<Theme> =
         std::cell::Cell::new(ThemeId::Chocola.colors());
-    /// Theme last pushed to the native title bar; re-applied only on change.
-    static TITLEBAR_THEME: std::cell::Cell<Option<ThemeId>> = std::cell::Cell::new(None);
+    /// Colours last pushed to the native title bar; re-applied only on change
+    /// (so it follows a theme fade frame by frame, then goes quiet).
+    static TITLEBAR_THEME: std::cell::Cell<Option<Theme>> = std::cell::Cell::new(None);
 }
 
 fn t() -> Theme {
@@ -772,6 +795,10 @@ impl Default for AppMonitor {
         let (vrc_evt_tx, vrc_evt_rx) = std::sync::mpsc::channel::<crate::vrchat_api::VRChatEvent>();
         crate::vrchat_api::spawn_worker(vrc_cmd_rx, vrc_evt_tx);
 
+        // VRChat video cache worker (idles until enabled in the UI).
+        let (video_cache_tx, video_cache_rx) = std::sync::mpsc::channel::<crate::video_cache::Event>();
+        crate::video_cache::spawn(video_cache_tx);
+
         crate::console::step("fetching the weather");
         let (weather_result_sender, weather_result_receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -822,6 +849,9 @@ impl Default for AppMonitor {
                 Ok("playspace") => MenuSection::Playspace,
                 Ok("music") => MenuSection::Music,
                 Ok("shader") => MenuSection::ShaderAudio,
+                Ok("settings") => MenuSection::Settings,
+                #[cfg(feature = "dev")]
+                Ok("dev") => MenuSection::Developer,
                 _ => MenuSection::Home,
             },
 
@@ -836,6 +866,10 @@ impl Default for AppMonitor {
             download_jobs: Vec::new(),
             dl_settings: crate::ytdl::Settings::load(),
             yt_search_engine: crate::ytdl::SearchEngine::YouTube,
+
+            video_cache_settings: crate::video_cache::Settings::load(),
+            video_cache_receiver: video_cache_rx,
+            video_cache_log: Vec::new(),
 
             yt_search_query: String::new(),
             yt_search_results: Vec::new(),
@@ -863,6 +897,7 @@ impl Default for AppMonitor {
 
             fonts_loaded: false,
             theme_id: ThemeId::load_saved(),
+            theme_fade: None,
             chocola_avatar: None,
 
             vrchat_world: String::from("Not in world"),
@@ -927,7 +962,7 @@ impl Default for AppMonitor {
             cover_pending: std::collections::HashSet::new(),
             now_art: None,
             now_art_requested: String::new(),
-            vis_peaks: [0.0; 32],
+            scene: music_scene::Scene::default(),
             playlists_loaded: false,
             seek_drag: None,
             spotify_search_query: String::new(),
@@ -965,14 +1000,34 @@ impl eframe::App for AppMonitor {
             self.spotify_authenticated = true;
         }
 
-        CURRENT_THEME.with(|c| c.set(self.theme_id.colors()));
-        if TITLEBAR_THEME.with(|c| c.replace(Some(self.theme_id))) != Some(self.theme_id) {
+        let target = self.theme_id.colors();
+        let shown = match self.theme_fade {
+            Some((from, start)) => {
+                let p = ((ctx.input(|i| i.time) - start) / THEME_FADE_SECS).clamp(0.0, 1.0) as f32;
+                if p >= 1.0 {
+                    self.theme_fade = None;
+                    target
+                } else {
+                    ctx.request_repaint();
+                    from.lerp(&target, p * p * (3.0 - 2.0 * p))
+                }
+            }
+            None => target,
+        };
+        CURRENT_THEME.with(|c| c.set(shown));
+        if TITLEBAR_THEME.with(|c| c.replace(Some(shown))) != Some(shown) {
             #[cfg(windows)]
-            self.theme_id.colors().apply_titlebar(frame);
+            shown.apply_titlebar(frame);
         }
         let theme = t();
         theme.apply_visuals(ctx);
         crate::style::apply(ctx);
+
+        // Dev builds: Ctrl+Shift+D opens the Developer page (VRChat-gated).
+        #[cfg(feature = "dev")]
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D)) {
+            self.selected_section = MenuSection::Developer;
+        }
 
         if self.chocola_avatar.is_none() {
             let bytes = crate::assets::read_asset("chocola_icon.png", crate::assets::ICON_PNG);
@@ -1190,6 +1245,12 @@ impl eframe::App for AppMonitor {
             j.finished_at.map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(true)
         });
 
+        // Video cache: drain events into a short recent-activity feed.
+        while let Ok(ev) = self.video_cache_receiver.try_recv() {
+            self.video_cache_log.insert(0, ev);
+        }
+        self.video_cache_log.truncate(20);
+
         if let Some(receiver) = &self.weather_result_receiver {
             while let Ok(result) = receiver.try_recv() {
                 match result {
@@ -1327,6 +1388,12 @@ impl eframe::App for AppMonitor {
                     .show_separator_line(true)
                     .show_inside(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            updates::sidebar_notice(ui, &mut self.selected_section);
+                            // Dev builds: shown only for an allowed VRChat account.
+                            #[cfg(feature = "dev")]
+                            if crate::dev::account::signed_in() {
+                                nav_to(ui, MenuSection::Developer, &mut self.selected_section);
+                            }
                             nav_to(ui, MenuSection::Settings, &mut self.selected_section);
                         });
                     });
@@ -1370,6 +1437,8 @@ impl eframe::App for AppMonitor {
                     MenuSection::Playspace => playspace_page(ui),
                     MenuSection::Home => self.home_page(ui),
                     MenuSection::Settings => self.settings_page(ui),
+                    #[cfg(feature = "dev")]
+                    MenuSection::Developer => dev_page::page(ui, &mut self.selected_section),
 
                     MenuSection::ShaderAudio => shader_audio::page(ui),
 
@@ -1738,6 +1807,9 @@ impl eframe::App for AppMonitor {
                                     }
                                 });
                         });
+
+                        ui.add_space(12.0);
+                        self.video_cache_card(ui);
                     }
                 });
             });
@@ -1859,6 +1931,87 @@ impl AppMonitor {
             {
                 self.dl_settings.announce_chatbox = announce;
                 self.dl_settings.save();
+            }
+        });
+    }
+
+    /// Asks where cached VRChat videos go. Returns whether one was chosen.
+    fn pick_video_cache_folder(&mut self) -> bool {
+        let mut dialog = rfd::FileDialog::new().set_title("Where should Chocola cache VRChat videos?");
+        let start = self.video_cache_settings.folder().filter(|p| p.is_dir()).or_else(|| {
+            std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Videos")).filter(|p| p.is_dir())
+        });
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else { return false };
+        self.video_cache_settings.cache_dir = dir.display().to_string();
+        self.video_cache_settings.save();
+        true
+    }
+
+    /// Toggle + folder + recent activity for caching VRChat world videos
+    /// (USharpVideo, VideoTXL, ProTV, …) locally through yt-dlp as they play.
+    fn video_cache_card(&mut self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(overline("VRCHAT VIDEO CACHE"));
+            ui.add_space(8.0);
+            let mut enabled = self.video_cache_settings.enabled;
+            if switch(ui, &mut enabled, "Cache videos playing in VRChat")
+                .on_hover_text("Saves a local copy of every video a world's player loads, through yt-dlp.")
+                .changed()
+            {
+                if enabled && self.video_cache_settings.folder().is_none() && !self.pick_video_cache_folder() {
+                    enabled = false; // folder choice cancelled: stay off
+                }
+                self.video_cache_settings.enabled = enabled;
+                self.video_cache_settings.save();
+            }
+            if enabled {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let folder = self.video_cache_settings.folder();
+                    ui.label(egui::RichText::new("\u{F024B}").size(16.0).color(if folder.is_some() { t().accent } else { t().text_muted }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(dir) = &folder {
+                            if ui.button("Change…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.pick_video_cache_folder();
+                            }
+                            if ui
+                                .add_enabled(dir.is_dir(), egui::Button::new("\u{F0770}  Open"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let _ = open::that(dir);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(dir.display().to_string()).size(13.0).color(t().text))
+                                        .truncate(true),
+                                )
+                                .on_hover_text(dir.display().to_string());
+                            });
+                        } else if ui.button("Choose folder…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.pick_video_cache_folder();
+                        }
+                    });
+                });
+                if !self.video_cache_log.is_empty() {
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        for ev in &self.video_cache_log {
+                            let text = match ev {
+                                crate::video_cache::Event::Queued { url } => format!("⬇ Caching {url}"),
+                                crate::video_cache::Event::Cached { url, path } => {
+                                    format!("✓ Cached {url} → {}", path.display())
+                                }
+                                crate::video_cache::Event::Failed { url, reason } => format!("✗ {url}: {reason}"),
+                            };
+                            ui.label(label_dim(text));
+                        }
+                    });
+                }
             }
         });
     }
@@ -2794,6 +2947,10 @@ impl AppMonitor {
                     );
                 }
             });
+            ui.add_space(12.0);
+            home_assistant::card(ui);
+            ui.add_space(12.0);
+            updates::card(ui);
         });
     }
 
@@ -2852,6 +3009,10 @@ impl AppMonitor {
                     };
                     p.rect_stroke(rect, 10.0, stroke);
                     if resp.clicked() {
+                        if id != self.theme_id {
+                            // Start from what is on screen, so re-clicking mid-fade stays smooth.
+                            self.theme_fade = Some((t(), ui.input(|i| i.time)));
+                        }
                         self.theme_id = id;
                         id.save();
                     }
@@ -2999,38 +3160,6 @@ fn seek_bar(ui: &mut egui::Ui, frac: f32, drag: &mut Option<f32>, enabled: bool)
     seek
 }
 
-/// Spectrum bars with falling peak caps.
-fn visualizer(ui: &mut egui::Ui, bins: &[f32; 32], peaks: &mut [f32; 32], height: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
-    let p = ui.painter();
-    let n = bins.len();
-    let gap = 4.0;
-    let bw = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(1.0);
-    let silent = bins.iter().all(|v| *v < 0.01);
-    let (a, b) = if silent {
-        (mix(t().card, t().text, 0.15), mix(t().card, t().text, 0.15))
-    } else {
-        (t().accent, mix(t().accent, t().text, 0.55))
-    };
-    for (i, (&v, peak)) in bins.iter().zip(peaks.iter_mut()).enumerate() {
-        // sqrt lifts quiet bands so the whole range moves.
-        let v = v.clamp(0.0, 1.0).sqrt();
-        *peak = v.max(*peak - 0.012);
-        let x = rect.left() + i as f32 * (bw + gap);
-        let h = (v * (height - 6.0)).max(3.0);
-        let color = mix(a, b, i as f32 / (n - 1) as f32);
-        p.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + bw, rect.bottom())),
-            (bw / 2.0).min(3.0),
-            color,
-        );
-        if *peak > 0.03 {
-            let y = rect.bottom() - (*peak * (height - 6.0)).max(3.0) - 3.0;
-            p.rect_filled(egui::Rect::from_min_max(egui::pos2(x, y - 2.0), egui::pos2(x + bw, y)), 1.0, color.gamma_multiply(0.7));
-        }
-    }
-}
-
 /// One song row: cover, title, artist · album, duration. Click to play.
 fn track_row(ui: &mut egui::Ui, cover: Option<&egui::TextureHandle>, tr: &crate::rspotify::TrackResult, current: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::click());
@@ -3142,6 +3271,27 @@ impl AppMonitor {
     }
 
     fn music_page(&mut self, ui: &mut egui::Ui) {
+        // Reactive backdrop: reserve its slot under everything, fill it once
+        // the player has placed the cover (rings start there).
+        // The central panel's area (what's left after the side/top panels);
+        // the ui's own clip rect spans the whole window.
+        let scene_area = ui.ctx().available_rect();
+        let scene_painter = ui.painter().with_clip_rect(scene_area);
+        let scene_slot = scene_painter.add(egui::Shape::Noop);
+        self.scene.art = None; // set again by the player this frame
+        self.music_page_content(ui);
+        let np = self.now_playing();
+        let playing = np.as_ref().map_or(false, |n| n.track.playing);
+        let bins = if playing { crate::loopback::visualizer_spectrum() } else { [0.0; 32] };
+        let now = ui.input(|i| i.time);
+        let art = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| (a.key.as_str(), &*a.rgba));
+        if self.scene.update(now, &bins, art) {
+            ui.ctx().request_repaint();
+        }
+        scene_painter.set(scene_slot, egui::Shape::Vec(self.scene.shapes(now, scene_area)));
+    }
+
+    fn music_page_content(&mut self, ui: &mut egui::Ui) {
         page_header(ui, MenuSection::Music, "What's playing in Spotify or any app, and your Spotify library.");
         let np = self.now_playing();
         if np.as_ref().map_or(false, |n| n.track.playing) || self.seek_drag.is_some() {
@@ -3196,6 +3346,7 @@ impl AppMonitor {
     /// a soft backdrop made from the cover's colours.
     fn player_card(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, art_max: f32) {
         let bg = ui.painter().add(egui::Shape::Noop);
+        let glow = ui.painter().add(egui::Shape::Noop);
         let inner = egui::Frame::none().inner_margin(egui::Margin::same(22.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let tex = self.now_art.as_ref().filter(|_| np.is_some()).map(|a| a.tex.clone());
@@ -3209,6 +3360,7 @@ impl AppMonitor {
             };
             ui.vertical_centered(|ui| {
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let rect = self.cover_halo(rect);
                 ui.painter().add(egui::Shape::mesh(
                     egui::epaint::Shadow {
                         offset: egui::vec2(0.0, 10.0),
@@ -3248,12 +3400,10 @@ impl AppMonitor {
 
             self.player_seek(ui, n);
             self.player_transport(ui, n, true);
-            ui.add_space(14.0);
-            let bins = if tr.playing { crate::loopback::visualizer_spectrum() } else { [0.0; 32] };
-            visualizer(ui, &bins, &mut self.vis_peaks, 56.0);
         });
 
         self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
+        self.paint_card_glow(ui, glow, inner.response.rect);
     }
 
     fn player_seek(&mut self, ui: &mut egui::Ui, n: &crate::player::NowPlaying) {
@@ -3335,31 +3485,47 @@ impl AppMonitor {
     /// of its colours), then the card colour again so text keeps contrast.
     fn paint_player_backdrop(&self, ui: &egui::Ui, bg: egui::layers::ShapeIdx, rect: egui::Rect, has_np: bool) {
         let rounding = egui::Rounding::same(18.0);
+        // A glassy card so the page's motion shows through (the veil below
+        // still keeps text contrast).
+        let glass = 0.6;
         let mut shapes = vec![
             egui::Shape::mesh(card_frame().shadow.tessellate(rect, rounding)),
-            egui::Shape::rect_filled(rect, rounding, t().card),
+            egui::Shape::rect_filled(rect, rounding, t().card.gamma_multiply(glass)),
         ];
         if let Some(art) = self.now_art.as_ref().filter(|_| has_np) {
             let light = t().is_light();
-            let mut s = egui::epaint::RectShape::filled(
-                rect,
-                rounding,
-                if light { egui::Color32::WHITE } else { egui::Color32::from_gray(120) },
-            );
+            let tint = if light { egui::Color32::WHITE } else { egui::Color32::from_gray(120) };
+            let mut s = egui::epaint::RectShape::filled(rect, rounding, tint.gamma_multiply(glass));
             s.fill_texture_id = art.backdrop.id();
             s.uv = egui::Rect::from_min_max(egui::pos2(0.1, 0.1), egui::pos2(0.9, 0.9));
             shapes.push(s.into());
             let veil = t().card.gamma_multiply(if light { 0.72 } else { 0.45 });
             shapes.push(egui::Shape::rect_filled(rect, rounding, veil));
         }
-        shapes.push(egui::Shape::rect_stroke(rect, rounding, egui::Stroke::new(1.0, t().border)));
+        let edge = if has_np { self.scene.edge(t().border) } else { t().border };
+        shapes.push(egui::Shape::rect_stroke(rect, rounding, egui::Stroke::new(1.0, edge)));
         ui.painter().set(bg, egui::Shape::Vec(shapes));
+    }
+
+    /// Remembers where the cover is (halo + beat rings start there) and
+    /// returns it with a slight paint-only swell on the bass; layout keeps `rect`.
+    fn cover_halo(&mut self, rect: egui::Rect) -> egui::Rect {
+        self.scene.art = Some(rect);
+        rect.expand(self.scene.pulse())
+    }
+
+    /// Fills a player card's glow slot (reserved right after its backdrop)
+    /// with the halo and beat rings, clipped to the card.
+    fn paint_card_glow(&self, ui: &egui::Ui, slot: egui::layers::ShapeIdx, card: egui::Rect) {
+        let now = ui.input(|i| i.time);
+        ui.painter().with_clip_rect(card.intersect(ui.clip_rect())).set(slot, egui::Shape::Vec(self.scene.card_layer(now)));
     }
 
     /// Wide player: cover on the left, track + seek + transport + visualizer
     /// on the right. Fixed height, so it never scrolls away.
     fn player_hero(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>, art: f32) {
         let bg = ui.painter().add(egui::Shape::Noop);
+        let glow = ui.painter().add(egui::Shape::Noop);
         let inner = egui::Frame::none().inner_margin(egui::Margin::same(20.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -3369,6 +3535,7 @@ impl AppMonitor {
                 let aspect = tex.as_ref().map_or(1.0, |t| t.aspect_ratio());
                 let size = if aspect > 1.15 { egui::vec2(art * 16.0 / 9.0, art) } else { egui::Vec2::splat(art) };
                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                let rect = self.cover_halo(rect);
                 ui.painter().add(egui::Shape::mesh(
                     egui::epaint::Shadow {
                         offset: egui::vec2(0.0, 8.0),
@@ -3435,29 +3602,29 @@ impl AppMonitor {
                     self.player_seek(ui, n);
                     ui.horizontal(|ui| {
                         self.player_transport(ui, n, false);
-                        ui.add_space(12.0);
-                        if ui.available_width() > 120.0 {
-                            let bins = if tr.playing { crate::loopback::visualizer_spectrum() } else { [0.0; 32] };
-                            ui.vertical(|ui| {
-                                ui.add_space(8.0);
-                                visualizer(ui, &bins, &mut self.vis_peaks, 44.0);
-                            });
-                        }
                     });
                 });
             });
         });
         self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
+        self.paint_card_glow(ui, glow, inner.response.rect);
     }
 
     /// The slim player in a card with the cover-tinted backdrop.
     fn player_slim_card(&mut self, ui: &mut egui::Ui, np: &Option<crate::player::NowPlaying>) {
         let bg = ui.painter().add(egui::Shape::Noop);
+        let glow = ui.painter().add(egui::Shape::Noop);
         let inner = egui::Frame::none().inner_margin(egui::Margin::symmetric(16.0, 14.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.player_compact(ui, np, false)
         });
         self.paint_player_backdrop(ui, bg, inner.response.rect, np.is_some());
+        if np.is_some() {
+            // compact_ui puts its 64 px cover at the frame's inner top-left.
+            let art = egui::Rect::from_min_size(inner.response.rect.min + egui::vec2(16.0, 14.0), egui::Vec2::splat(64.0));
+            self.scene.art = Some(art);
+            self.paint_card_glow(ui, glow, inner.response.rect);
+        }
         if inner.inner == CompactAction::PopOut {
             let open = !self.mini_is_open();
             self.set_mini(open);

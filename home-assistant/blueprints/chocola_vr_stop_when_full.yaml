@@ -1,0 +1,138 @@
+blueprint:
+  name: Chocola - Stop charging VR gear when full
+  description: >
+    Turns your VR charger plug off once every controller and tracker that
+    Chocola reports is fully charged, and can send you a notification.
+
+    Needs Chocola's Home Assistant sync (Chocola → Settings → Home Assistant)
+    with SteamVR running, because that's when controllers and trackers report
+    their battery. New trackers are picked up automatically: the "lowest
+    battery" sensor covers every device that's switched on.
+  domain: automation
+  author: Aayuri (Chocola)
+  source_url: https://github.com/aafidev/chocola-osc/blob/main/home-assistant/blueprints/chocola_vr_stop_when_full.yaml
+  input:
+    charger:
+      name: Charger plug
+      description: The smart plug your controllers and trackers charge from.
+      selector:
+        entity:
+          domain: switch
+    lowest_battery:
+      name: Lowest VR battery sensor
+      description: Created by Chocola. Leave as is unless you renamed it.
+      default: sensor.chocola_vr_lowest_battery
+      selector:
+        entity:
+          domain: sensor
+    full_at:
+      name: Full at
+      description: Turn the plug off when every device is at or above this.
+      default: 100
+      selector:
+        number:
+          min: 50
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+          mode: slider
+    power_sensor:
+      name: Charger power sensor (optional)
+      description: >
+        If your plug measures power, pick its power sensor so the plug is only
+        switched off while it's actually charging something.
+      default: ""
+      selector:
+        entity:
+          domain: sensor
+          device_class: power
+    min_power:
+      name: Charging draw (W)
+      description: Above this the plug counts as charging. Only used with a power sensor.
+      default: 1.5
+      selector:
+        number:
+          min: 0
+          max: 50
+          step: 0.1
+          unit_of_measurement: W
+          mode: box
+    turn_back_on_after:
+      name: Turn the plug back on after
+      description: >
+        Switch the plug back on this long after it was turned off, so the next
+        time you put something on charge it just works. 0 leaves it off.
+      default: 10
+      selector:
+        number:
+          min: 0
+          max: 240
+          step: 1
+          unit_of_measurement: min
+          mode: box
+    notify_action:
+      name: Notification action (optional)
+      description: >
+        For example notify.mobile_app_your_phone. Leave empty for no
+        notification.
+      default: ""
+      selector:
+        text:
+
+mode: single
+
+trigger_variables:
+  lowest_battery: !input lowest_battery
+  full_at: !input full_at
+
+variables:
+  charger: !input charger
+  power_sensor: !input power_sensor
+  min_power: !input min_power
+  notify_action: !input notify_action
+  turn_back_on_after: !input turn_back_on_after
+
+triggers:
+  - trigger: template
+    value_template: >
+      {{ states(lowest_battery) | is_number
+         and states(lowest_battery) | float >= full_at | float }}
+
+conditions:
+  - condition: template
+    value_template: "{{ is_state(charger, 'on') }}"
+  - condition: template
+    value_template: >
+      {{ power_sensor in ['', none]
+         or states(power_sensor) | float(0) > min_power | float(0) }}
+
+actions:
+  - action: switch.turn_off
+    target:
+      entity_id: !input charger
+  - if:
+      - condition: template
+        value_template: "{{ notify_action not in ['', none] }}"
+    then:
+      - action: "{{ notify_action }}"
+        data:
+          title: VR gear fully charged
+          message: >
+            All {{ state_attr(lowest_battery, 'devices') or '' }} VR devices
+            are charged. {{ state_attr(charger, 'friendly_name') or charger }}
+            turned off{% if turn_back_on_after | int(0) > 0 %} and comes back
+            on in {{ turn_back_on_after | int }} min{% endif %}.
+  # Re-arm the plug so the next charge doesn't need a manual switch-on.
+  - if:
+      - condition: template
+        value_template: "{{ turn_back_on_after | int(0) > 0 }}"
+    then:
+      - delay:
+          minutes: "{{ turn_back_on_after | int }}"
+      - if:
+          - condition: template
+            value_template: "{{ is_state(charger, 'off') }}"
+        then:
+          - action: switch.turn_on
+            target:
+              entity_id: !input charger

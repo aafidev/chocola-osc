@@ -4,6 +4,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc::{Receiver, Sender, TryRecvError}};
 use std::time::{Duration, Instant};
 
+/// Id of the VRChat account signed in to Chocola (empty when signed out).
+static CURRENT_USER_ID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_current_user_id(id: &str) {
+    if let Ok(mut g) = CURRENT_USER_ID.lock() {
+        *g = id.to_string();
+    }
+}
+
+/// The signed-in VRChat user id (`usr_…`), verified against `/auth/user`.
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
+pub fn current_user_id() -> Option<String> {
+    CURRENT_USER_ID.lock().ok().map(|g| g.clone()).filter(|s| !s.is_empty())
+}
+
 use reqwest::cookie::{CookieStore, Jar};
 use serde::{Deserialize, Serialize};
 
@@ -561,6 +576,7 @@ pub fn spawn_worker(cmd_rx: Receiver<VRChatCommand>, event_tx: Sender<VRChatEven
                         let user = r.json::<serde_json::Value>().await.unwrap_or_default();
                         if let Some(id) = user.get("id").and_then(|v| v.as_str()) {
                             s.user_id = id.to_string();
+                            set_current_user_id(id);
                         }
                         let name = user.get("displayName").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         println!("[VRChat] Restored session from saved auth cookie.");
@@ -621,6 +637,7 @@ pub fn spawn_worker(cmd_rx: Receiver<VRChatCommand>, event_tx: Sender<VRChatEven
                             let _ = client.post(format!("{}/logout", BASE)).send().await;
                             crate::secrets::remove(crate::secrets::VRCHAT_AUTH);
                             s = Session::default();
+                            set_current_user_id("");
                             println!("[VRChat] Logged out — auth cookie removed.");
                         }
                         VRChatCommand::FetchUserDetail { user_id } => {
@@ -1070,6 +1087,7 @@ async fn send_location(client: &reqwest::Client, event_tx: &Sender<VRChatEvent>,
             if let Ok(v) = r.json::<serde_json::Value>().await {
                 if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
                     s.user_id = id.to_string();
+                    set_current_user_id(id);
                 }
             }
         }

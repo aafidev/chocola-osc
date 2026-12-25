@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/aafidev/PerplexityShader/releases/latest";
-const PUBLIC_KEY: &str = include_str!("../shader-signing.pub");
+pub(crate) const PUBLIC_KEY: &str = include_str!("../shader-signing.pub");
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 /// Written into the project; Unity runs it on the next refresh. Its path is
@@ -246,7 +246,7 @@ fn queue_import(project: &Path, package: &Path) -> Result<(), String> {
 }
 
 /// GET with a size cap, so a hostile or broken server can't fill memory.
-fn download(client: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn download(client: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err("Refusing a download that isn't HTTPS.".into());
     }
@@ -268,14 +268,14 @@ fn download(client: &reqwest::blocking::Client, url: &str, max: u64) -> Result<V
     Ok(bytes)
 }
 
-/// The package must be signed by the Chocola shader key, and the signed
-/// trusted comment must name this exact file, so a validly signed file can't
-/// be passed off under another name.
-fn verify(public_key: &str, package: &[u8], signature: &str, expected_name: &str) -> Result<(), String> {
-    let key = PublicKey::decode(public_key).map_err(|_| "Chocola's shader key is damaged.".to_string())?;
+/// The file must be signed by the Chocola release key (shader packages and
+/// app updates share it), and the signed trusted comment must name this
+/// exact file, so a validly signed file can't be passed off under another name.
+pub(crate) fn verify(public_key: &str, package: &[u8], signature: &str, expected_name: &str) -> Result<(), String> {
+    let key = PublicKey::decode(public_key).map_err(|_| "Chocola's signing key is damaged.".to_string())?;
     let sig = Signature::decode(signature).map_err(|_| "The signature file is damaged.".to_string())?;
     key.verify(package, &sig, false)
-        .map_err(|_| "The package's signature doesn't match. It was not installed.".to_string())?;
+        .map_err(|_| "The download's signature doesn't match. It was not installed.".to_string())?;
     if sig.trusted_comment() != expected_name {
         return Err("The signature is for a different file. It was not installed.".into());
     }
@@ -283,7 +283,7 @@ fn verify(public_key: &str, package: &[u8], signature: &str, expected_name: &str
 }
 
 /// Release asset names become file names, so only allow a plain name.
-fn safe_file_name(name: &str) -> bool {
+pub(crate) fn safe_file_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
@@ -305,7 +305,7 @@ fn save(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// Write via a temp file + rename so a reader never sees half a file.
-fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)

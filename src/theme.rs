@@ -224,7 +224,7 @@ impl ThemeId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub bg: Color32,
     pub chrome: Color32,
@@ -244,6 +244,27 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 impl Theme {
+    /// Blend every colour from `self` toward `to` (`t` 0..=1), for theme fades.
+    pub fn lerp(&self, to: &Theme, t: f32) -> Theme {
+        let mix = |a: Color32, b: Color32| {
+            let ch = |x: u8, y: u8| eframe::egui::lerp(x as f32..=y as f32, t).round() as u8;
+            Color32::from_rgba_unmultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+        };
+        Theme {
+            bg: mix(self.bg, to.bg),
+            chrome: mix(self.chrome, to.chrome),
+            content: mix(self.content, to.content),
+            card: mix(self.card, to.card),
+            accent: mix(self.accent, to.accent),
+            accent_light: mix(self.accent_light, to.accent_light),
+            accent_dim: mix(self.accent_dim, to.accent_dim),
+            text: mix(self.text, to.text),
+            text_dim: mix(self.text_dim, to.text_dim),
+            text_muted: mix(self.text_muted, to.text_muted),
+            border: mix(self.border, to.border),
+        }
+    }
+
     pub fn card_frame(&self) -> eframe::egui::Frame {
         eframe::egui::Frame::none()
             .fill(self.card)
@@ -361,5 +382,20 @@ impl Theme {
         visuals.widgets.open = visuals.widgets.hovered;
         visuals.override_text_color = Some(self.text);
         ctx.set_visuals(visuals);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lerp_hits_both_ends_and_midpoint() {
+        let (a, b) = (ThemeId::ALL[0].colors(), ThemeId::ALL[1].colors());
+        assert_eq!(a.lerp(&b, 0.0), a);
+        assert_eq!(a.lerp(&b, 1.0), b);
+        let mid = a.lerp(&b, 0.5).bg;
+        let between = |x: u8, y: u8, m: u8| x.min(y) <= m && m <= x.max(y);
+        assert!(between(a.bg.r(), b.bg.r(), mid.r()) && between(a.bg.g(), b.bg.g(), mid.g()));
     }
 }

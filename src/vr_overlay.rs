@@ -333,6 +333,9 @@ fn run_session() {
         if let Some(m) = mover.as_mut() {
             m.tick();
         }
+        if let Some(s) = &system {
+            crate::ha_bridge::sample(s);
+        }
         let data = STATE.lock().unwrap().clone();
         let mode = attach();
         let dev_idx = match mode {
@@ -502,6 +505,7 @@ fn run_session() {
         ov.DestroyOverlay.unwrap()(thumb);
         ov.DestroyOverlay.unwrap()(dash);
     }
+    crate::ha_bridge::session_end();
     set_status("Overlay off".to_string());
 }
 

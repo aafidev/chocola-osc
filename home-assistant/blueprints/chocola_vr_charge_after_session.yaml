@@ -1,0 +1,91 @@
+blueprint:
+  name: Chocola - Charge VR gear after a session
+  description: >
+    When you close SteamVR, turns your VR charger plug on if any controller or
+    tracker is below a level you choose, and can remind you to put them on
+    charge. Pair it with "Chocola - Stop charging VR gear when full".
+
+    Needs Chocola's Home Assistant sync (Chocola → Settings → Home Assistant).
+  domain: automation
+  author: Aayuri (Chocola)
+  source_url: https://github.com/aafidev/chocola-osc/blob/main/home-assistant/blueprints/chocola_vr_charge_after_session.yaml
+  input:
+    charger:
+      name: Charger plug
+      description: The smart plug your controllers and trackers charge from.
+      selector:
+        entity:
+          domain: switch
+    session_sensor:
+      name: VR session sensor
+      description: Created by Chocola. On while SteamVR runs.
+      default: binary_sensor.chocola_vr_session
+      selector:
+        entity:
+          domain: binary_sensor
+    lowest_battery:
+      name: Lowest VR battery sensor
+      description: Created by Chocola. Leave as is unless you renamed it.
+      default: sensor.chocola_vr_lowest_battery
+      selector:
+        entity:
+          domain: sensor
+    charge_below:
+      name: Charge when below
+      description: Turn the plug on if any device ended the session under this.
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+          mode: slider
+    notify_action:
+      name: Notification action (optional)
+      description: >
+        For example notify.mobile_app_your_phone. Leave empty for no
+        notification.
+      default: ""
+      selector:
+        text:
+
+mode: single
+
+variables:
+  charger: !input charger
+  lowest_battery: !input lowest_battery
+  notify_action: !input notify_action
+
+triggers:
+  - trigger: state
+    entity_id: !input session_sensor
+    from: "on"
+    to: "off"
+
+conditions:
+  - condition: numeric_state
+    entity_id: !input lowest_battery
+    below: !input charge_below
+
+actions:
+  # Usually already on (the "when full" blueprint turns it back on), but make sure.
+  - if:
+      - condition: template
+        value_template: "{{ is_state(charger, 'off') }}"
+    then:
+      - action: switch.turn_on
+        target:
+          entity_id: !input charger
+  - if:
+      - condition: template
+        value_template: "{{ notify_action not in ['', none] }}"
+    then:
+      - action: "{{ notify_action }}"
+        data:
+          title: Charge your VR gear
+          message: >
+            Lowest was {{ states(lowest_battery) }}%
+            ({{ state_attr(lowest_battery, 'device') or 'a device' }}).
+            {{ state_attr(charger, 'friendly_name') or charger }} is on, so put
+            your controllers and trackers on charge.

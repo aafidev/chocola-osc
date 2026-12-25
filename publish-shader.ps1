@@ -6,22 +6,16 @@
 #   2. Commit and push the shader repo, then push the tag:  git tag vX.Y.Z; git push origin vX.Y.Z
 #   3. .\publish-shader.ps1 -Package <file> [-Notes "what changed"]
 #
-# The signing key lives DPAPI-encrypted in ~/.minisign/chocola-shaders.key.dpapi
-# (readable only by this Windows account). It is decrypted to a private temp
-# folder just for signing. If it is ever lost, make a new key pair, replace
-# shader-signing.pub and ship a Chocola update.
+# Signing is minisign-sign.ps1 (key handling is described there).
 param(
     [Parameter(Mandatory = $true)][string]$Package,
     [string]$Notes = "",
     [switch]$SignOnly
 )
 $ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.Security
 
 $Repo      = "aafidev/PerplexityShader"
 $Folder    = "Assets/Aayuri's Shaders/Perplexity Shader - Aayuri"
-$PubKey    = Join-Path $PSScriptRoot "shader-signing.pub"
-$SecretKey = Join-Path $HOME ".minisign\chocola-shaders.key.dpapi"
 
 $Package = (Resolve-Path $Package).Path
 $name = Split-Path -Leaf $Package
@@ -57,24 +51,9 @@ try {
     Remove-Item -Recurse -Force $work
 }
 
-# --- Sign. The trusted comment is the file name; Chocola checks it.
+# --- Sign with the Chocola release key (trusted comment = file name).
+& (Join-Path $PSScriptRoot "minisign-sign.ps1") -File $Package
 $sig = "$Package.minisig"
-$keyDir = Join-Path ([IO.Path]::GetTempPath()) ("chocola-key-" + [guid]::NewGuid())
-New-Item -ItemType Directory $keyDir | Out-Null
-try {
-    $keyFile = Join-Path $keyDir "k"
-    $plain = [Security.Cryptography.ProtectedData]::Unprotect(
-        [IO.File]::ReadAllBytes($SecretKey), $null, "CurrentUser")
-    [IO.File]::WriteAllBytes($keyFile, $plain)
-    [Array]::Clear($plain, 0, $plain.Length)
-    minisign -S -s $keyFile -t $name -m $Package -x $sig | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Signing failed." }
-} finally {
-    Remove-Item -Recurse -Force $keyDir
-}
-minisign -V -p $PubKey -m $Package -x $sig -q
-if ($LASTEXITCODE -ne 0) { throw "The new signature doesn't verify against shader-signing.pub." }
-Write-Host "Signed: $sig"
 if ($SignOnly) { return }
 
 # --- Publish to GitHub with the gh CLI (it holds the login; no token here).
