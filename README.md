@@ -80,6 +80,8 @@ Chocola sends these avatar floats, each 0 to 1:
 | `ChocolaAmp` | overall loudness |
 | `Bass`, `LowMid`, `HighMid`, `Treble` | frequency bands |
 
+They're network-synced, so other players see your shaders react too. That costs 40 of your avatar's 256 synced bits.
+
 Wire them to your shader's materials. If your shader reads AudioLink's `_AudioTexture`, the scripts in [`unity/`](unity) do that wiring for you.
 
 If you use my Perplexity shader, go to the Shader Audio page, pick your avatar project and press *Install in Unity*. Chocola downloads the signed package from [aafidev/PerplexityShader](https://github.com/aafidev/PerplexityShader), checks the signature, and opens Unity's import window (starting Unity if it isn't open).
