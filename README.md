@@ -1,8 +1,20 @@
+<div align="center">
+
+<img src="chocola_icon.png" width="128" alt="Chocola icon" />
+
 # Chocola
 
-[![Latest release](https://img.shields.io/github/v/release/aafidev/chocola-osc?label=download&color=8b5e3c)](https://github.com/aafidev/chocola-osc/releases/latest)
+**A VRChat companion for Windows, on your desktop and in the SteamVR dashboard.**
 
-Chocola is a VRChat companion app for Windows. It puts your music in the chatbox, your world in your Discord status and your desktop audio into your avatar's shaders, plus a handful of smaller things I wanted while playing. It's one small native app that runs on the desktop and inside the SteamVR dashboard.
+[![Latest release](https://img.shields.io/github/v/release/aafidev/chocola-osc?label=release&color=8b5e3c&style=flat-square)](https://github.com/aafidev/chocola-osc/releases/latest) [![Chocolatey](https://img.shields.io/badge/choco%20install-chocola-5c3d2e?style=flat-square)](https://community.chocolatey.org/packages/chocola) ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-6b6b6b?style=flat-square) ![Made with Rust](https://img.shields.io/badge/made%20with-Rust-6b6b6b?style=flat-square)
+
+[Install](#install) · [Setup](#setup) · [Privacy](#privacy) · [Building](#building)
+
+</div>
+
+<br />
+
+Chocola puts your music in the chatbox, your world in your Discord status and your desktop audio into your avatar's shaders, plus a handful of smaller things I wanted while playing. It's one small native app, written in Rust.
 
 ## What it does
 
@@ -104,4 +116,6 @@ There's an optional pre-commit hook that blocks secret files and token-looking l
 git config core.hooksPath .githooks
 ```
 
-Chocola isn't affiliated with VRChat, Spotify or Discord.
+---
+
+<div align="center"><sub>Made by Aayuri. Not affiliated with VRChat, Spotify or Discord.</sub></div>
