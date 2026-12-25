@@ -140,8 +140,8 @@ fn install_latest() -> Result<String, String> {
         .ok_or("The latest release isn't signed, so Chocola won't install it.")?;
 
     set_status(Status::Busy(format!("Downloading Perplexity {}…", release.tag_name)));
-    let sig_bytes = download(&client, &signature.browser_download_url, MAX_SIGNATURE_BYTES)?;
-    let pkg_bytes = download(&client, &package.browser_download_url, MAX_PACKAGE_BYTES)?;
+    let sig_bytes = download(&client, &signature.browser_download_url, MAX_SIGNATURE_BYTES, &mut |_| {})?;
+    let pkg_bytes = download(&client, &package.browser_download_url, MAX_PACKAGE_BYTES, &mut |_| {})?;
     let sig_text = String::from_utf8(sig_bytes).map_err(|_| "The signature file is damaged.".to_string())?;
     verify(PUBLIC_KEY, &pkg_bytes, &sig_text, &package.name)?;
 
@@ -246,7 +246,13 @@ fn queue_import(project: &Path, package: &Path) -> Result<(), String> {
 }
 
 /// GET with a size cap, so a hostile or broken server can't fill memory.
-pub(crate) fn download(client: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
+/// `progress` gets 0..=1 as bytes arrive (only when the size is known).
+pub(crate) fn download(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    max: u64,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err("Refusing a download that isn't HTTPS.".into());
     }
@@ -258,10 +264,20 @@ pub(crate) fn download(client: &reqwest::blocking::Client, url: &str, max: u64) 
     if resp.content_length().is_some_and(|n| n > max) {
         return Err("The download is larger than expected; stopped.".into());
     }
+    let total = resp.content_length();
+    let mut body = resp.take(max + 1);
     let mut bytes = Vec::new();
-    resp.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = body.read(&mut chunk).map_err(|e| format!("Download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        if let Some(total) = total.filter(|&t| t > 0) {
+            progress((bytes.len() as f32 / total as f32).min(1.0));
+        }
+    }
     if bytes.len() as u64 > max {
         return Err("The download is larger than expected; stopped.".into());
     }

@@ -1419,6 +1419,9 @@ impl eframe::App for AppMonitor {
                     });
             });
 
+        // ── Update status bar (bottom of the content column) ─────────────────
+        updates::bar(ctx);
+
         // ── Central content panel ─────────────────────────────────────────────
         egui::CentralPanel::default()
             .frame(
@@ -1813,8 +1816,6 @@ impl eframe::App for AppMonitor {
                     }
                 });
             });
-
-        updates::prompt(ctx);
 
         // ── Spotify auth modal ─────────────────────────────────────────────────
         // Only shown when the auto-capture server couldn't bind (fallback mode).
