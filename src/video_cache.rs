@@ -293,12 +293,9 @@ pub fn run_stub() -> i32 {
         }
     }
     let Some(real) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join(REAL_YTDLP))) else { return 1 };
-    // VRChat's own lookups hit YouTube's bot check too: lend them the
-    // user's sign-in, unless VRChat already passed cookies itself.
-    let mut cmd = std::process::Command::new(&real);
-    let has_cookies = args.iter().filter_map(|a| a.to_str()).any(|a| a.starts_with("--cookies"));
-    let _jar = if has_cookies { None } else { crate::ytdl::add_cookies(&mut cmd, false) };
-    match cmd.args(&args).status() {
+    // VRChat's arguments go through untouched: its yt-dlp build rejects any
+    // option it doesn't expect (cookies included) with exit code 2.
+    match std::process::Command::new(&real).args(&args).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("ERROR: [Chocola] couldn't start VRChat's yt-dlp ({}): {e}", real.display());

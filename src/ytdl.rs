@@ -38,8 +38,15 @@ pub fn has_ffmpeg() -> bool {
 /// start" error). Keep the jar alive until the command has finished.
 pub fn yt_dlp() -> (Command, Option<CookieJar>) {
     let mut cmd = Command::new(yt_dlp_path().unwrap_or_else(|| PathBuf::from("yt-dlp")));
-    let jar = add_cookies(&mut cmd, true);
+    let jar = if can_sign_in() { add_cookies(&mut cmd) } else { None };
     (cmd, jar)
+}
+
+/// Whether yt-dlp runs can carry a YouTube sign-in. Only the user's own
+/// yt-dlp can: VRChat's build has every cookie option removed and exits
+/// with "no such option: --cookies".
+pub fn can_sign_in() -> bool {
+    on_path("yt-dlp.exe").is_some()
 }
 
 // ── YouTube sign-in (cookies) ───────────────────────────────────────────────
@@ -120,30 +127,25 @@ pub fn set_cookie_source(source: Cookies, settings: &mut Settings) {
     settings.save();
 }
 
-/// One run's cookies.txt. Deleted on drop; in the app, the cookies YouTube
-/// rotated during the run are kept, so the session stays valid longer.
+/// One run's cookies.txt. Deleted on drop; the cookies YouTube rotated during
+/// the run are kept, so the session stays valid longer.
 pub struct CookieJar {
     path: PathBuf,
-    save_back: bool,
 }
 
 impl Drop for CookieJar {
     fn drop(&mut self) {
-        if self.save_back {
-            if let Some(text) = std::fs::read_to_string(&self.path).ok().and_then(|t| filter_cookies(&t).ok()) {
-                if crate::secrets::get(COOKIES_SECRET).as_deref() != Some(text.trim()) {
-                    crate::secrets::set(COOKIES_SECRET, &text);
-                }
+        if let Some(text) = std::fs::read_to_string(&self.path).ok().and_then(|t| filter_cookies(&t).ok()) {
+            if crate::secrets::get(COOKIES_SECRET).as_deref() != Some(text.trim()) {
+                crate::secrets::set(COOKIES_SECRET, &text);
             }
         }
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// Adds the chosen YouTube cookies to a yt-dlp command. `in_app` is false
-/// for the VRChat stub: it's another process, so it reads the store without
-/// writing (a write would race the app's own copy of every secret).
-pub fn add_cookies(cmd: &mut Command, in_app: bool) -> Option<CookieJar> {
+/// Adds the chosen YouTube cookies to a yt-dlp command.
+fn add_cookies(cmd: &mut Command) -> Option<CookieJar> {
     match Settings::load().cookies {
         Cookies::None => None,
         Cookies::Firefox => {
@@ -151,14 +153,14 @@ pub fn add_cookies(cmd: &mut Command, in_app: bool) -> Option<CookieJar> {
             None
         }
         Cookies::File => {
-            let text = if in_app { crate::secrets::get(COOKIES_SECRET) } else { crate::secrets::peek(COOKIES_SECRET) }?;
+            let text = crate::secrets::get(COOKIES_SECRET)?;
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("chocola-cookies-{}-{n}.txt", std::process::id()));
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
             std::io::Write::write_all(&mut f, text.as_bytes()).ok()?;
             cmd.arg("--cookies").arg(&path);
-            Some(CookieJar { path, save_back: in_app })
+            Some(CookieJar { path })
         }
     }
 }

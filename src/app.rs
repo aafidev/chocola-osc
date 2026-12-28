@@ -2000,8 +2000,8 @@ impl AppMonitor {
         true
     }
 
-    /// Where yt-dlp gets YouTube cookies, for the downloader, the video cache
-    /// and VRChat's own lookups: gets past "confirm you're not a bot".
+    /// Where yt-dlp gets YouTube cookies, for the downloader and the video
+    /// cache: gets past "confirm you're not a bot".
     fn youtube_sign_in_card(&mut self, ui: &mut egui::Ui) {
         use crate::ytdl::Cookies;
         let note_id = egui::Id::new("youtube_cookie_note");
@@ -2020,9 +2020,12 @@ impl AppMonitor {
                 ui.painter().circle_filled(dot.center(), 4.0, color);
                 ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(t().text)).wrap(true));
             });
+            if current != Cookies::None && !crate::ytdl::can_sign_in() {
+                ui.label(egui::RichText::new("Not in use yet: VRChat's copy of yt-dlp can't sign in. Install your own (winget install yt-dlp) and restart Chocola.").size(12.5).color(t().accent_light));
+            }
             ui.add_space(2.0);
             ui.label(label_dim(
-                "Used for downloads, the video cache and VRChat's own video lookups. A spare Google account is safest. Chrome and Edge lock their cookies, so export cookies.txt from a private window (e.g. the \"Get cookies.txt LOCALLY\" extension), then close that window.",
+                "Used for downloads and for saving videos to the cache. VRChat's own lookups can't use it. A spare Google account is safest. Chrome and Edge lock their cookies, so export cookies.txt from a private window (e.g. the \"Get cookies.txt LOCALLY\" extension), then close that window.",
             ));
             ui.add_space(10.0);
             let mut changed = None;
