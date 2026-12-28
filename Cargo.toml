@@ -1,6 +1,6 @@
 [package]
 name = "Chocola"
-version = "0.4.16"
+version = "0.4.17"
 edition = "2021"
 license = "MIT"
 authors = ["Aayuri"]
@@ -79,6 +79,6 @@ dev = ["dep:sha2"]
 winres = "0.1.12"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"

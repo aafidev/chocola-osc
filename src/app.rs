@@ -22,6 +22,14 @@ mod music_scene;
 
 /// Picking a theme cross-fades the whole UI into it instead of snapping.
 const THEME_FADE_SECS: f64 = 0.35;
+/// Weather refresh: normally, and after a failed fetch.
+const WEATHER_EVERY: Duration = Duration::from_secs(600);
+const WEATHER_RETRY: Duration = Duration::from_secs(60);
+/// Idle redraw rate: keeps the clock/uptime and polled data current. Pages
+/// that animate (music, meters, hovers, fades) request faster repaints.
+const IDLE_REPAINT: Duration = Duration::from_millis(500);
+/// How often chatbox/Discord state and the SteamVR snapshot are refreshed.
+const BG_PUSH_EVERY: Duration = Duration::from_millis(250);
 mod home_assistant;
 #[cfg(feature = "dev")]
 mod dev_page;
@@ -273,6 +281,14 @@ pub struct AppMonitor {
     pub weather_result_receiver: Option<std::sync::mpsc::Receiver<Result<crate::weather::WeatherResult, Box<dyn std::error::Error + Send>>>>,
 
     pub weather_osc_enabled: bool,
+    /// Wakes the weather worker early (API key edited).
+    weather_refresh: Sender<()>,
+    /// This frame's "now playing", composed once per frame (see `update`).
+    np_cache: Option<crate::player::NowPlaying>,
+    /// Last chatbox / Discord presence hand-off to the background ticker.
+    last_bg_push: Instant,
+    /// Theme whose visuals/style are currently installed in egui.
+    applied_theme: Option<Theme>,
 
     pub show_spotify_auth_modal: bool,
     pub spotify_auth_code_input: String,
@@ -768,9 +784,8 @@ impl Default for AppMonitor {
         let (spotify_update_sender, spotify_update_receiver) = std::sync::mpsc::channel();
         let sender_clone = spotify_update_sender.clone();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
             loop {
-                let now_playing = rt.block_on(crate::rspotify::get_current_spotify_song());
+                let now_playing = crate::rt::block_on(crate::rspotify::get_current_spotify_song());
                 crate::player::hub_set_spotify(now_playing.clone());
                 let _ = sender_clone.send(now_playing);
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -803,13 +818,19 @@ impl Default for AppMonitor {
 
         crate::console::step("fetching the weather");
         let (weather_result_sender, weather_result_receiver) = std::sync::mpsc::channel();
+        let (weather_refresh, weather_refresh_rx) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().unwrap();
             loop {
                 let api_key = crate::secrets::get(crate::secrets::WEATHER_API_KEY);
-                let result = rt.block_on(crate::weather::get_weather_for_current_location(api_key));
+                let result = crate::rt::block_on(crate::weather::get_weather_for_current_location(api_key));
+                // Weather barely changes, and OpenWeatherMap's free tier allows
+                // 1,000 calls/day: every 10 min, sooner after an error or when
+                // the API key is edited.
+                let wait = if result.is_ok() { WEATHER_EVERY } else { WEATHER_RETRY };
                 let _ = weather_result_sender.send(result);
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                if let Err(mpsc::RecvTimeoutError::Disconnected) = weather_refresh_rx.recv_timeout(wait) {
+                    break;
+                }
             }
         });
 
@@ -822,9 +843,11 @@ impl Default for AppMonitor {
 
         crate::console::step("laying out the window");
 
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
         Self {
             custom_text: String::new(),
-            app_list: get_running_apps(),
+            // Filled by the app-list worker, which runs right away.
+            app_list: Vec::new(),
             joystick_pos: egui::Vec2::ZERO,
             speed_multiplier: 1.0,
             clock_enabled: false,
@@ -889,6 +912,10 @@ impl Default for AppMonitor {
             weather_result_receiver: Some(weather_result_receiver),
 
             weather_osc_enabled: false,
+            weather_refresh,
+            np_cache: None,
+            last_bg_push: long_ago,
+            applied_theme: None,
             show_spotify_auth_modal: false,
             spotify_auth_code_input: String::new(),
             spotify_client_id: crate::secrets::get(crate::secrets::SPOTIFY_CLIENT_ID)
@@ -1023,8 +1050,12 @@ impl eframe::App for AppMonitor {
             shown.apply_titlebar(frame);
         }
         let theme = t();
-        theme.apply_visuals(ctx);
-        crate::style::apply(ctx);
+        // Visuals/style only change with the theme (or during its fade).
+        if self.applied_theme != Some(shown) {
+            theme.apply_visuals(ctx);
+            crate::style::apply(ctx);
+            self.applied_theme = Some(shown);
+        }
 
         // Dev builds: Ctrl+Shift+D opens the Developer page (VRChat-gated).
         #[cfg(feature = "dev")]
@@ -1047,35 +1078,6 @@ impl eframe::App for AppMonitor {
                 ));
                 println!("✅ Header avatar loaded (Chocola).");
             }
-        }
-
-        // --- Push overview snapshot to the SteamVR overlay ---
-        {
-            let now = Local::now();
-            let world = match self.vrchat_world.as_str() {
-                "" | "Not in world" => String::new(),
-                w if self.vrchat_instance_type.is_empty() => w.to_string(),
-                w => format!("{w} · {}", self.vrchat_instance_type),
-            };
-            crate::vr_overlay::set_overview(crate::vr_overlay::Overview {
-                theme: self.theme_id,
-                clock: now.format("%H:%M").to_string(),
-                date: now.format("%A %-d %B").to_string(),
-                weather_temp: self.weather_temp.map(|t| format!("{t:.0}°")).unwrap_or_default(),
-                weather_place: self.weather_location.clone(),
-                weather_desc: self.weather_status.clone(),
-                track: self.current_track(),
-                source: self.now_playing().map(|n| n.source).unwrap_or_default(),
-                art: self.now_art.as_ref().map(|a| (a.key.clone(), a.rgba.clone())),
-                world,
-                user: if self.vrchat_vrc_logged_in { self.vrchat_vrc_display_name.clone() } else { String::new() },
-                friends_online: self.vrchat_vrc_friends.len(),
-                apps: self.app_list.clone(),
-                chatbox_text: self
-                    .current_track()
-                    .map(|tr| crate::chatbox::render(&self.chatbox.template, &tr))
-                    .unwrap_or_default(),
-            });
         }
 
         // --- Background tasks ---
@@ -1121,13 +1123,18 @@ impl eframe::App for AppMonitor {
                 }
                 VRChatEvent::FriendsUpdate(friends) => {
                     self.vrchat_vrc_friends = friends;
+                    self.social.version += 1;
                 }
-                VRChatEvent::OfflineFriends(friends) => self.social.offline = friends,
+                VRChatEvent::OfflineFriends(friends) => {
+                    self.social.offline = friends;
+                    self.social.version += 1;
+                }
                 VRChatEvent::Feed(entries) => self.social.push_feed(entries),
                 VRChatEvent::Worlds(worlds) => {
                     for w in worlds {
                         self.social.worlds.insert(w.id.clone(), w);
                     }
+                    self.social.version += 1;
                 }
                 VRChatEvent::Favorites(favs) => self.social.set_favorites(favs),
                 VRChatEvent::FriendRequests(reqs) => self.social.requests = reqs,
@@ -1180,17 +1187,12 @@ impl eframe::App for AppMonitor {
                 }
             }
         }
-        self.tick_rich_presence();
-
         if let Some(receiver) = &self.spotify_update_receiver {
             if let Ok(new_now_playing) = receiver.try_recv() {
                 self.spotify_now_playing = new_now_playing;
                 self.spotify_polled_at = Instant::now();
             }
         }
-        self.sync_covers(ctx);
-        self.tick_search();
-
         // Spotify search results
         if let Some(rx) = &self.spotify_search_receiver {
             if let Ok(results) = rx.try_recv() {
@@ -1289,7 +1291,27 @@ impl eframe::App for AppMonitor {
             }
         }
 
-        self.tick_live_chatbox();
+        // "Now playing" is composed once per frame from the latest polls; every
+        // page, the chatbox, Discord and the overlay read this copy.
+        self.np_cache = crate::player::compose(
+            self.spotify_now_playing.as_ref(),
+            self.spotify_polled_at,
+            self.media_info.as_ref(),
+            self.media_polled_at,
+        );
+        self.sync_covers(ctx);
+        self.tick_search();
+
+        // Chatbox, Discord presence and the SteamVR snapshot don't need 60 Hz:
+        // their own send intervals are seconds long.
+        if self.last_bg_push.elapsed() >= BG_PUSH_EVERY {
+            self.last_bg_push = Instant::now();
+            self.tick_rich_presence();
+            self.tick_live_chatbox();
+            if crate::vr_overlay::enabled() {
+                self.push_overview();
+            }
+        }
         self.mini_player(ctx);
 
         // ── Top panel ─────────────────────────────────────────────────────────
@@ -1822,6 +1844,8 @@ impl eframe::App for AppMonitor {
 
                         ui.add_space(12.0);
                         self.video_cache_card(ui);
+                        ui.add_space(12.0);
+                        self.youtube_sign_in_card(ui);
                     }
                 });
             });
@@ -1857,7 +1881,13 @@ impl eframe::App for AppMonitor {
                 });
         }
 
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // Animated pages/widgets ask for faster repaints themselves; while a
+        // reply is outstanding, poll for it quickly so results show at once.
+        let waiting = self.spotify_search_receiver.is_some()
+            || self.spotify_playlists_receiver.is_some()
+            || self.spotify_playlist_tracks_receiver.is_some()
+            || !self.download_jobs.is_empty();
+        ctx.request_repaint_after(if waiting { Duration::from_millis(100) } else { IDLE_REPAINT });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1960,6 +1990,63 @@ impl AppMonitor {
         self.video_cache_settings.cache_dir = dir.display().to_string();
         self.video_cache_settings.save();
         true
+    }
+
+    /// Where yt-dlp gets YouTube cookies, for the downloader, the video cache
+    /// and VRChat's own lookups: gets past "confirm you're not a bot".
+    fn youtube_sign_in_card(&mut self, ui: &mut egui::Ui) {
+        use crate::ytdl::Cookies;
+        let note_id = egui::Id::new("youtube_cookie_note");
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(overline("YOUTUBE SIGN-IN"));
+            ui.add_space(8.0);
+            let current = self.dl_settings.cookies;
+            let (color, text) = match current {
+                Cookies::None => (t().text_muted, "Not signed in. Fine until YouTube asks to \"confirm you're not a bot\"."),
+                Cookies::Firefox => (t().accent, "Using your Firefox sign-in. Stay signed in to YouTube there."),
+                Cookies::File => (t().accent, "Using imported cookies.txt (stored encrypted)."),
+            };
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(t().text)).wrap(true));
+            });
+            ui.add_space(2.0);
+            ui.label(label_dim(
+                "Used for downloads, the video cache and VRChat's own video lookups. A spare Google account is safest. Chrome and Edge lock their cookies, so export cookies.txt from a private window (e.g. the \"Get cookies.txt LOCALLY\" extension), then close that window.",
+            ));
+            ui.add_space(10.0);
+            let mut changed = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("\u{F0552}  Import cookies.txt…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if let Some(file) = rfd::FileDialog::new().add_filter("cookies.txt", &["txt"]).pick_file() {
+                        changed = Some(crate::ytdl::import_cookies(&file, &mut self.dl_settings).map(|()| "Imported.".to_string()));
+                    }
+                }
+                if crate::ytdl::has_firefox() && current != Cookies::Firefox {
+                    if ui.button("\u{F0239}  Use Firefox").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        crate::ytdl::set_cookie_source(Cookies::Firefox, &mut self.dl_settings);
+                        changed = Some(Ok(String::new()));
+                    }
+                }
+                if current != Cookies::None && ui.button("Sign out").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    crate::ytdl::set_cookie_source(Cookies::None, &mut self.dl_settings);
+                    changed = Some(Ok(String::new()));
+                }
+            });
+            if let Some(result) = changed {
+                if result.is_ok() {
+                    // Videos that hit the bot check get another go right away.
+                    crate::video_cache::retry_failed();
+                }
+                let note = result.unwrap_or_else(|e| e);
+                ui.data_mut(|d| d.insert_temp(note_id, note));
+            }
+            if let Some(note) = ui.data(|d| d.get_temp::<String>(note_id)).filter(|n| !n.is_empty()) {
+                ui.label(label_dim(note));
+            }
+        });
     }
 
     /// One switch to start saving the videos VRChat worlds play; folder,
@@ -2103,7 +2190,35 @@ impl AppMonitor {
     }
 
     fn now_playing(&self) -> Option<crate::player::NowPlaying> {
-        crate::player::compose(self.spotify_now_playing.as_ref(), self.spotify_polled_at, self.media_info.as_ref(), self.media_polled_at)
+        self.np_cache.clone()
+    }
+
+    /// Hands the SteamVR overlay its data (it redraws only on change).
+    fn push_overview(&mut self) {
+        let now = Local::now();
+        let world = match self.vrchat_world.as_str() {
+            "" | "Not in world" => String::new(),
+            w if self.vrchat_instance_type.is_empty() => w.to_string(),
+            w => format!("{w} · {}", self.vrchat_instance_type),
+        };
+        let np = self.np_cache.as_ref();
+        let track = np.map(|n| n.track.clone());
+        crate::vr_overlay::set_overview(crate::vr_overlay::Overview {
+            theme: self.theme_id,
+            clock: now.format("%H:%M").to_string(),
+            date: now.format("%A %-d %B").to_string(),
+            weather_temp: self.weather_temp.map(|t| format!("{t:.0}°")).unwrap_or_default(),
+            weather_place: self.weather_location.clone(),
+            weather_desc: self.weather_status.clone(),
+            chatbox_text: track.as_ref().map(|tr| crate::chatbox::render(&self.chatbox.template, tr)).unwrap_or_default(),
+            track,
+            source: np.map(|n| n.source).unwrap_or_default(),
+            art: self.now_art.as_ref().map(|a| (a.key.clone(), a.rgba.clone())),
+            world,
+            user: if self.vrchat_vrc_logged_in { self.vrchat_vrc_display_name.clone() } else { String::new() },
+            friends_online: self.vrchat_vrc_friends.len(),
+            apps: self.app_list.clone(),
+        });
     }
 
     fn current_track(&self) -> Option<crate::chatbox::Track> {
@@ -2473,6 +2588,12 @@ struct MiniShared {
     art_ready: Option<(String, Option<image::RgbaImage>)>,
 }
 
+/// Reused across cover downloads (each blocking client owns a thread).
+fn mini_cover_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default())
+}
+
 fn mini_player_ui(ctx: &egui::Context, shared: &std::sync::Arc<std::sync::Mutex<MiniShared>>) {
     let np = crate::player::current();
     let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -2494,7 +2615,7 @@ fn mini_player_ui(ctx: &egui::Context, shared: &std::sync::Arc<std::sync::Mutex<
             std::thread::spawn(move || {
                 let bytes = match src {
                     crate::player::CoverSrc::Bytes(b) => Some(b.to_vec()),
-                    crate::player::CoverSrc::Url(u) => reqwest::blocking::get(&u).and_then(|r| r.bytes()).ok().map(|b| b.to_vec()),
+                    crate::player::CoverSrc::Url(u) => mini_cover_client().get(&u).send().and_then(|r| r.bytes()).ok().map(|b| b.to_vec()),
                 };
                 let img = bytes
                     .and_then(|b| image::load_from_memory(&b).ok())
@@ -2912,16 +3033,18 @@ impl AppMonitor {
                     ui.add_space(8.0);
                     ui.label(label_dim("OpenWeatherMap API key, stored encrypted for this Windows user."));
                     ui.add_space(6.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.weather_api_key_input)
-                                .password(true)
-                                .hint_text("API key…")
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
+                    let key_edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.weather_api_key_input)
+                            .password(true)
+                            .hint_text("API key…")
+                            .desired_width(ui.available_width()),
+                    );
+                    if key_edit.changed() {
                         crate::secrets::set(crate::secrets::WEATHER_API_KEY, &self.weather_api_key_input);
+                    }
+                    // Fetch with the new key once editing is done, not per keystroke.
+                    if key_edit.lost_focus() && !self.weather_api_key_input.trim().is_empty() {
+                        let _ = self.weather_refresh.send(());
                     }
                     ui.add_space(6.0);
                     if ui.button("Get a free key").clicked() {
@@ -3321,9 +3444,7 @@ impl AppMonitor {
         self.spotify_search_receiver = Some(rx);
         self.spotify_search_status = "Searching…".into();
         std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Runtime::new() {
-                let _ = tx.send(rt.block_on(crate::rspotify::search_tracks(&q, 40)));
-            }
+            let _ = tx.send(crate::rt::block_on(crate::rspotify::search_tracks(&q, 40)));
         });
     }
 
@@ -3947,9 +4068,7 @@ impl AppMonitor {
         let (tx, rx) = std::sync::mpsc::channel();
         self.spotify_playlists_receiver = Some(rx);
         std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Runtime::new() {
-                let _ = tx.send(rt.block_on(crate::rspotify::get_user_playlists()));
-            }
+            let _ = tx.send(crate::rt::block_on(crate::rspotify::get_user_playlists()));
         });
     }
 
@@ -3961,9 +4080,7 @@ impl AppMonitor {
         let (tx, rx) = std::sync::mpsc::channel();
         self.spotify_playlist_tracks_receiver = Some(rx);
         std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Runtime::new() {
-                let _ = tx.send(rt.block_on(crate::rspotify::get_playlist_tracks(&id)));
-            }
+            let _ = tx.send(crate::rt::block_on(crate::rspotify::get_playlist_tracks(&id)));
         });
     }
 
@@ -4143,8 +4260,7 @@ impl AppMonitor {
                 ui.add_space(12.0);
                 if ui.button("󰌆  Authenticate with Spotify").clicked() {
                     std::thread::spawn(|| {
-                        let rt = tokio::runtime::Runtime::new().unwrap();
-                        let _ = rt.block_on(crate::rspotify::init_spotify());
+                        let _ = crate::rt::block_on(crate::rspotify::init_spotify());
                     });
                     // The modal only appears if auto-capture is
                     // unavailable (checked via the auth-needed channel).

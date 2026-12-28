@@ -18,7 +18,7 @@
 //! notices within seconds, keeps the new one as the real copy, and puts the
 //! stub back. Turning the cache off puts VRChat's yt-dlp back.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -293,7 +293,12 @@ pub fn run_stub() -> i32 {
         }
     }
     let Some(real) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join(REAL_YTDLP))) else { return 1 };
-    match std::process::Command::new(&real).args(&args).status() {
+    // VRChat's own lookups hit YouTube's bot check too: lend them the
+    // user's sign-in, unless VRChat already passed cookies itself.
+    let mut cmd = std::process::Command::new(&real);
+    let has_cookies = args.iter().filter_map(|a| a.to_str()).any(|a| a.starts_with("--cookies"));
+    let _jar = if has_cookies { None } else { crate::ytdl::add_cookies(&mut cmd, false) };
+    match cmd.args(&args).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("ERROR: [Chocola] couldn't start VRChat's yt-dlp ({}): {e}", real.display());
@@ -500,24 +505,44 @@ fn find_cached(dir: &Path, key: &str) -> Option<PathBuf> {
     ["mp4", "webm", "mkv"].iter().map(|ext| dir.join(format!("{key}.{ext}"))).find(|p| p.is_file())
 }
 
-/// Keys being downloaded right now, so repeat plays don't start a second copy.
-static IN_FLIGHT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// A failed video is retried after this long (or sooner, see
+/// [`retry_failed`]), so a world looping one video doesn't hammer YouTube.
+const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Per key: `None` = downloading now (repeat plays don't start a second
+/// copy), `Some(t)` = failed at `t`.
+static JOBS: Mutex<Option<HashMap<String, Option<Instant>>>> = Mutex::new(None);
+
+/// Lets every failed video try again on its next play (e.g. after signing in).
+pub fn retry_failed() {
+    if let Ok(mut jobs) = JOBS.lock() {
+        jobs.get_or_insert_with(HashMap::new).retain(|_, failed| failed.is_none());
+    }
+}
 
 fn queue_download(url: String, dir: PathBuf, tx: Sender<Event>) {
     let key = cache_key(&url);
     {
-        let Ok(mut set) = IN_FLIGHT.lock() else { return };
-        if !set.get_or_insert_with(HashSet::new).insert(key.clone()) {
-            return;
+        let Ok(mut jobs) = JOBS.lock() else { return };
+        let jobs = jobs.get_or_insert_with(HashMap::new);
+        match jobs.get(&key) {
+            Some(None) => return,
+            Some(Some(at)) if at.elapsed() < RETRY_AFTER => return,
+            _ => {}
         }
+        jobs.insert(key.clone(), None);
     }
     std::thread::Builder::new()
         .name("chocola-video-cache-dl".into())
         .spawn(move || {
             let _ = tx.send(Event::Queued { url: url.clone() });
             let result = download(&url, &dir, &key);
-            if let Ok(mut set) = IN_FLIGHT.lock() {
-                set.get_or_insert_with(HashSet::new).remove(&key);
+            if let Ok(mut jobs) = JOBS.lock() {
+                let jobs = jobs.get_or_insert_with(HashMap::new);
+                match result {
+                    Ok(_) => jobs.remove(&key),
+                    Err(_) => jobs.insert(key.clone(), Some(Instant::now())),
+                };
             }
             let _ = tx.send(match result {
                 Ok(path) => Event::Cached { url, path },
@@ -527,9 +552,12 @@ fn queue_download(url: String, dir: PathBuf, tx: Sender<Event>) {
         .ok();
 }
 
+/// Longest video worth caching.
+const MAX_SECS: u32 = 3 * 3600;
+
 fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut cmd = crate::ytdl::yt_dlp();
+    let (mut cmd, _jar) = crate::ytdl::yt_dlp();
     // H.264 MP4 plays in both of VRChat's players (AVPro and Unity's).
     // Merging separate video + audio needs ffmpeg; without it, take the best
     // single MP4 that already has both.
@@ -538,10 +566,9 @@ fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     } else {
         cmd.arg("-f").arg("b[ext=mp4]/b");
     }
+    // Live streams never end, and multi-hour loops would fill the disk.
+    cmd.arg("--match-filter").arg(format!("!is_live & duration <? {MAX_SECS}"));
     cmd.arg("--no-playlist").arg("-o").arg(dir.join(format!("{key}.%(ext)s")));
-    if Path::new("cookies.txt").exists() {
-        cmd.arg("--cookies").arg("cookies.txt");
-    }
     cmd.arg("--").arg(url);
     {
         use std::os::windows::process::CommandExt;
@@ -551,7 +578,13 @@ fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     if !out.status.success() {
         return Err(crate::ytdl::first_line(&out.stderr));
     }
-    find_cached(dir, key).ok_or_else(|| "yt-dlp finished but saved no playable file.".to_string())
+    find_cached(dir, key).ok_or_else(|| {
+        if String::from_utf8_lossy(&out.stdout).contains("does not pass filter") {
+            format!("Live streams and videos over {} hours aren't cached.", MAX_SECS / 3600)
+        } else {
+            "yt-dlp finished but saved no playable file.".to_string()
+        }
+    })
 }
 
 /// (file count, total bytes) of the cache folder, for the UI.
@@ -593,6 +626,19 @@ mod tests {
         for bad in ["../x.mp4", "a/b.mp4", "..\\x.mp4", "x.exe", ".mp4", "x.mp4.part", "%2e%2e.mp4"] {
             assert!(!safe_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn failures_wait_before_retrying() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let key = cache_key("https://example.com/failed.mp4");
+        let failed_at = Instant::now();
+        let entry = || JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).cloned();
+        JOBS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), Some(failed_at));
+        queue_download("https://example.com/failed.mp4".into(), std::env::temp_dir(), tx);
+        assert_eq!(entry(), Some(Some(failed_at)), "still cooling down: no new download");
+        retry_failed();
+        assert_eq!(entry(), None);
     }
 
     #[test]

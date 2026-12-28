@@ -73,6 +73,14 @@ pub fn get(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Reads one key straight from disk without loading, migrating or writing
+/// the store. For short-lived helper processes (the VRChat yt-dlp stub), whose
+/// writes would race the running app's copy.
+pub fn peek(key: &str) -> Option<String> {
+    let map = decrypt_store(&fs::read(secrets_path()).ok()?)?;
+    map.get(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub fn set(key: &str, value: &str) {
     let Ok(mut map) = cache().lock() else {
         return;

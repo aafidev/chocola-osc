@@ -179,11 +179,7 @@ async fn try_restore_spotify_from_cache_inner() -> Option<Arc<AuthCodeSpotify>> 
 /// synchronous context (used on app startup). Returns `None` if no valid token
 /// could be restored.
 pub fn try_restore_spotify_from_cache_blocking() -> Option<Arc<AuthCodeSpotify>> {
-    use tokio::runtime::Runtime;
-    std::thread::spawn(|| {
-        let rt = Runtime::new().ok()?;
-        rt.block_on(try_restore_spotify_from_cache_inner())
-    })
+    std::thread::spawn(|| crate::rt::block_on(try_restore_spotify_from_cache_inner()))
     .join()
     .ok()
     .flatten()

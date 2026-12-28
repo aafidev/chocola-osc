@@ -228,8 +228,7 @@ pub fn send(source: Source, cmd: Cmd, playing: bool) {
     std::thread::spawn(move || match source {
         Source::Session => crate::media::control(cmd),
         Source::Spotify => {
-            let Ok(rt) = tokio::runtime::Runtime::new() else { return };
-            rt.block_on(async {
+            crate::rt::block_on(async {
                 match cmd {
                     Cmd::TogglePlay => crate::rspotify::toggle_playback(playing).await,
                     Cmd::Next => crate::rspotify::next_track().await,
@@ -244,9 +243,7 @@ pub fn send(source: Source, cmd: Cmd, playing: bool) {
 /// Play a Spotify track, continuing through `context` (playlist/album) after.
 pub fn play_spotify(track_uri: String, context: Option<String>) {
     std::thread::spawn(move || {
-        if let Ok(rt) = tokio::runtime::Runtime::new() {
-            rt.block_on(crate::rspotify::play(&track_uri, context.as_deref()));
-        }
+        crate::rt::block_on(crate::rspotify::play(&track_uri, context.as_deref()));
     });
 }
 

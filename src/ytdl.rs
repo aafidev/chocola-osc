@@ -33,10 +33,134 @@ pub fn has_ffmpeg() -> bool {
     on_path("ffmpeg.exe").is_some()
 }
 
-/// A yt-dlp command (falls back to the bare name so a missing binary still
-/// fails with a clear "couldn't start" error).
-pub fn yt_dlp() -> Command {
-    Command::new(yt_dlp_path().unwrap_or_else(|| PathBuf::from("yt-dlp")))
+/// A yt-dlp command with the user's YouTube sign-in attached (falls back to
+/// the bare name so a missing binary still fails with a clear "couldn't
+/// start" error). Keep the jar alive until the command has finished.
+pub fn yt_dlp() -> (Command, Option<CookieJar>) {
+    let mut cmd = Command::new(yt_dlp_path().unwrap_or_else(|| PathBuf::from("yt-dlp")));
+    let jar = add_cookies(&mut cmd, true);
+    (cmd, jar)
+}
+
+// ── YouTube sign-in (cookies) ───────────────────────────────────────────────
+//
+// YouTube answers yt-dlp with "Sign in to confirm you're not a bot" once it
+// distrusts an IP. A signed-in session gets past that. Firefox's cookie store
+// can be read directly; Chromium browsers encrypt theirs per app, so those
+// users import a cookies.txt instead. Imported cookies live in the DPAPI
+// store and only exist as a plain file for the length of one yt-dlp run.
+
+/// Where yt-dlp gets YouTube cookies from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cookies {
+    #[default]
+    None,
+    /// `--cookies-from-browser firefox`: always fresh, nothing stored.
+    Firefox,
+    /// An imported cookies.txt, kept encrypted under [`COOKIES_SECRET`].
+    File,
+}
+
+const COOKIES_SECRET: &str = "youtube_cookies";
+
+/// Whether a Firefox profile exists for `--cookies-from-browser firefox`.
+pub fn has_firefox() -> bool {
+    std::env::var_os("APPDATA").is_some_and(|a| Path::new(&a).join("Mozilla").join("Firefox").join("Profiles").is_dir())
+}
+
+/// Keeps only the YouTube/Google lines of a Netscape cookies.txt, so an
+/// export of a whole browser never stores bank or mail cookies. Err when it
+/// isn't a cookies.txt or has no YouTube cookies.
+pub fn filter_cookies(text: &str) -> Result<String, String> {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut youtube = 0;
+    for line in text.lines() {
+        let cookie = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if cookie.starts_with('#') || cookie.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = cookie.split('\t').collect();
+        if fields.len() != 7 {
+            continue;
+        }
+        let domain = fields[0].trim_start_matches('.').to_ascii_lowercase();
+        let is = |d: &str| domain == d || domain.ends_with(&format!(".{d}"));
+        if is("youtube.com") || is("google.com") {
+            youtube += is("youtube.com") as usize;
+            out.push_str(line.trim_end_matches('\r'));
+            out.push('\n');
+        }
+    }
+    if youtube == 0 {
+        return Err("No YouTube cookies in that file. Export cookies.txt while signed in on youtube.com.".into());
+    }
+    Ok(out)
+}
+
+/// Saves an imported cookies.txt (encrypted) and switches to it.
+pub fn import_cookies(path: &Path, settings: &mut Settings) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > 8 << 20 {
+        return Err("That file is too big to be a cookies.txt.".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read it: {e}"))?;
+    crate::secrets::set(COOKIES_SECRET, &filter_cookies(&text)?);
+    settings.cookies = Cookies::File;
+    settings.save();
+    Ok(())
+}
+
+/// Picks Firefox or none, and drops any imported cookies.
+pub fn set_cookie_source(source: Cookies, settings: &mut Settings) {
+    if source != Cookies::File {
+        crate::secrets::remove(COOKIES_SECRET);
+    }
+    settings.cookies = source;
+    settings.save();
+}
+
+/// One run's cookies.txt. Deleted on drop; in the app, the cookies YouTube
+/// rotated during the run are kept, so the session stays valid longer.
+pub struct CookieJar {
+    path: PathBuf,
+    save_back: bool,
+}
+
+impl Drop for CookieJar {
+    fn drop(&mut self) {
+        if self.save_back {
+            if let Some(text) = std::fs::read_to_string(&self.path).ok().and_then(|t| filter_cookies(&t).ok()) {
+                if crate::secrets::get(COOKIES_SECRET).as_deref() != Some(text.trim()) {
+                    crate::secrets::set(COOKIES_SECRET, &text);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Adds the chosen YouTube cookies to a yt-dlp command. `in_app` is false
+/// for the VRChat stub: it's another process, so it reads the store without
+/// writing (a write would race the app's own copy of every secret).
+pub fn add_cookies(cmd: &mut Command, in_app: bool) -> Option<CookieJar> {
+    match Settings::load().cookies {
+        Cookies::None => None,
+        Cookies::Firefox => {
+            cmd.arg("--cookies-from-browser").arg("firefox");
+            None
+        }
+        Cookies::File => {
+            let text = if in_app { crate::secrets::get(COOKIES_SECRET) } else { crate::secrets::peek(COOKIES_SECRET) }?;
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("chocola-cookies-{}-{n}.txt", std::process::id()));
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+            std::io::Write::write_all(&mut f, text.as_bytes()).ok()?;
+            cmd.arg("--cookies").arg(&path);
+            Some(CookieJar { path, save_back: in_app })
+        }
+    }
 }
 
 /// Live state of a download, streamed to the UI thread.
@@ -58,11 +182,12 @@ pub enum Event {
 pub struct Settings {
     pub output_dir: String,
     pub announce_chatbox: bool,
+    pub cookies: Cookies,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { output_dir: String::new(), announce_chatbox: true }
+        Settings { output_dir: String::new(), announce_chatbox: true, cookies: Cookies::None }
     }
 }
 
@@ -167,7 +292,8 @@ pub fn platform(url: &str) -> &'static str {
 /// Video title as a filesystem-safe file stem.
 pub fn get_title(url: &str) -> Result<String, String> {
     check_url(url)?;
-    let output = yt_dlp()
+    let (mut cmd, _jar) = yt_dlp();
+    let output = cmd
         .arg("--get-title")
         .arg("--")
         .arg(url)
@@ -184,9 +310,15 @@ pub fn get_title(url: &str) -> Result<String, String> {
         .collect())
 }
 
-/// First non-empty stderr line, trimmed — that's yt-dlp's actual error.
+/// Shown instead of YouTube's bot check, which only a sign-in gets past.
+pub const BOT_CHECK: &str = "YouTube wants a sign-in for this (\"confirm you're not a bot\"). Add or refresh YouTube sign-in on Chocola's Downloader page (YouTube sign-in).";
+
+/// yt-dlp's actual error: the last ERROR line, else the first non-empty one.
 pub(crate) fn first_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    if text.contains("Sign in to confirm") {
+        return BOT_CHECK.to_string();
+    }
     text.lines()
         .rev()
         .find(|l| l.contains("ERROR:"))
@@ -236,14 +368,11 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
         .collect();
     let out_template = output_dir.join(format!("{safe_stem}.%(ext)s"));
 
-    let mut cmd = yt_dlp();
+    let (mut cmd, _jar) = yt_dlp();
     cmd.arg("-x") // extract audio
         .arg("--audio-format").arg("mp3")
         .arg("--newline") // one progress line per update instead of \r spam
         .arg("-o").arg(out_template.as_os_str());
-    if Path::new("cookies.txt").exists() {
-        cmd.arg("--cookies").arg("cookies.txt");
-    }
     cmd.arg("--").arg(url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let cmd = match cmd.spawn() {
@@ -335,7 +464,8 @@ fn parse_search_output(stdout: &str) -> Vec<(String, String)> {
 /// Searches a platform for the query and returns (title, url) pairs.
 pub fn search(query: &str, engine: SearchEngine, max_results: usize) -> Result<Vec<(String, String)>, String> {
     let search_arg = format!("{}{}:{}", engine.prefix(), max_results, query);
-    let output = yt_dlp()
+    let (mut cmd, _jar) = yt_dlp();
+    let output = cmd
         .arg("--flat-playlist")
         .arg("--print")
         .arg("%(webpage_url)s|%(title)s")
@@ -411,6 +541,28 @@ fn announce(text: &str, notify: bool, wait: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_keep_only_youtube_and_google() {
+        let txt = "# Netscape HTTP Cookie File\r\n\
+.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\r\n\
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tdef\r\n\
+.google.com\tTRUE\t/\tTRUE\t0\tNID\tghi\r\n\
+.mybank.com\tTRUE\t/\tTRUE\t0\tsession\tsecret\r\n\
+.notyoutube.com\tTRUE\t/\tTRUE\t0\tx\ty\r\n";
+        let kept = filter_cookies(txt).unwrap();
+        assert!(kept.contains("SID\tabc") && kept.contains("#HttpOnly_.youtube.com") && kept.contains("NID\tghi"));
+        assert!(!kept.contains("mybank") && !kept.contains("notyoutube") && !kept.contains('\r'));
+        assert!(filter_cookies(".google.com\tTRUE\t/\tTRUE\t0\tNID\tx").is_err(), "needs a YouTube cookie");
+        assert!(filter_cookies("not a cookie file").is_err());
+    }
+
+    #[test]
+    fn bot_check_gets_a_plain_explanation() {
+        let err = b"ERROR: [youtube] 87rkKuWNRQ4: Sign in to confirm you\xe2\x80\x99re not a bot. This helps protect our community.";
+        assert_eq!(first_line(err), BOT_CHECK);
+        assert_eq!(first_line(b"ERROR: Unsupported URL"), "ERROR: Unsupported URL");
+    }
 
     #[test]
     fn non_http_urls_are_rejected() {

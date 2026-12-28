@@ -72,6 +72,10 @@ pub(super) struct Social {
     feed_search: String,
     friend_search: String,
     collapsed: HashSet<String>,
+    /// Bumped whenever friends, offline friends, worlds or favourites change.
+    pub version: u64,
+    /// Flattened sidebar, rebuilt only when its inputs change.
+    sidebar: Option<(SidebarKey, std::rc::Rc<Vec<SideItem>>)>,
     pub profile: Option<Profile>,
     toast: Option<(Result<String, String>, Instant)>,
     image_wants: Vec<(String, String)>,
@@ -95,6 +99,8 @@ impl Default for Social {
             feed_search: String::new(),
             friend_search: String::new(),
             collapsed: ["Offline".to_string()].into_iter().collect(),
+            version: 0,
+            sidebar: None,
             profile: None,
             toast: None,
             image_wants: Vec::new(),
@@ -112,6 +118,7 @@ impl Social {
 
     pub fn set_favorites(&mut self, favs: Vec<FavoriteFriend>) {
         self.favorites = favs.into_iter().map(|f| (f.user_id, f.id)).collect();
+        self.version += 1;
     }
 
     pub fn set_toast(&mut self, r: Result<String, String>) {
@@ -229,6 +236,17 @@ fn paint_pill(ui: &egui::Ui, left_center: egui::Pos2, text: &str, color: egui::C
     rect.width()
 }
 
+/// Everything the flattened sidebar depends on (see `Social::version`).
+#[derive(PartialEq)]
+struct SidebarKey {
+    version: u64,
+    search: String,
+    collapsed: usize,
+    online: usize,
+    offline: usize,
+    favorites: usize,
+}
+
 /// One entry in the flattened friends sidebar.
 enum SideItem {
     Header { key: String, label: String, count: usize, sub: Option<String> },
@@ -309,6 +327,7 @@ impl AppMonitor {
                     self.vrc(VRChatCommand::Logout);
                     self.vrchat_vrc_logged_in = false;
                     self.vrchat_vrc_friends.clear();
+                    self.social.version += 1;
                     self.vrchat_vrc_display_name.clear();
                     self.vrchat_image_cache.clear();
                     self.vrchat_image_pending.clear();
@@ -914,7 +933,26 @@ impl AppMonitor {
 
     /// Favourites, friends together in the same instance, in game, on the
     /// website, offline — flattened so the list can be virtualised.
-    fn sidebar_items(&self) -> Vec<SideItem> {
+    fn sidebar_items(&mut self) -> std::rc::Rc<Vec<SideItem>> {
+        let key = SidebarKey {
+            version: self.social.version,
+            search: self.social.friend_search.clone(),
+            collapsed: self.social.collapsed.len(),
+            online: self.vrchat_vrc_friends.len(),
+            offline: self.social.offline.len(),
+            favorites: self.social.favorites.len(),
+        };
+        if let Some((k, items)) = &self.social.sidebar {
+            if *k == key {
+                return items.clone();
+            }
+        }
+        let items = std::rc::Rc::new(self.build_sidebar_items());
+        self.social.sidebar = Some((key, items.clone()));
+        items
+    }
+
+    fn build_sidebar_items(&self) -> Vec<SideItem> {
         let needle = self.social.friend_search.trim().to_lowercase();
         let matches = |f: &VRChatFriend| {
             needle.is_empty()

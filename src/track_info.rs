@@ -82,12 +82,19 @@ pub fn is_browser(app: &str) -> bool {
     matches!(app, "Firefox" | "Chrome" | "Edge" | "Opera" | "Brave") || app.to_lowercase().contains("browser")
 }
 
+/// One client for all lookups: each blocking client owns a runtime thread
+/// and its own connection pool, so building one per song wasted both.
 fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-        .build()
-        .unwrap_or_default()
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 fn lookup(app: &str, title: &str, artist: &str, hint_s: f64) -> Option<Found> {

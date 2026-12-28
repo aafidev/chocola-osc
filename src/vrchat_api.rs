@@ -549,7 +549,7 @@ const WORLDS_PER_POLL: usize = 10;
 
 pub fn spawn_worker(cmd_rx: Receiver<VRChatCommand>, event_tx: Sender<VRChatEvent>) {
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let rt = crate::rt::get();
 
         let jar = Arc::new(Jar::default());
         let client = reqwest::Client::builder()
@@ -745,11 +745,16 @@ async fn fetch_image(client: &reqwest::Client, url: &str, size: u32) -> Result<(
         return Err(format!("HTTP {}", resp.status()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    // Decode + resize here (worker thread); the UI only uploads RGBA.
-    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-    let resized = img.resize(size, size, image::imageops::FilterType::Triangle).to_rgba8();
-    let (w, h) = resized.dimensions();
-    Ok((resized.into_raw(), w, h))
+    // Decode + resize off the async workers (shared runtime, CPU-bound work);
+    // the UI only uploads RGBA.
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        let resized = img.resize(size, size, image::imageops::FilterType::Triangle).to_rgba8();
+        let (w, h) = resized.dimensions();
+        Ok((resized.into_raw(), w, h))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Online friends (every poll), offline friends (`full`), the activity feed

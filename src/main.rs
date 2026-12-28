@@ -22,6 +22,7 @@ mod style;
 mod assets;
 mod secrets;
 mod shader_package;
+mod rt;
 mod utils {
     pub mod process;
 }
@@ -57,6 +58,9 @@ fn main() -> eframe::Result<()> {
     dotenv::dotenv().ok();
 
     crate::console::init();
+    // Open and validate the font chain (17 system fonts) while the workers
+    // and window start, instead of on the first frame.
+    std::thread::spawn(|| once_cell::sync::Lazy::force(&fonts::CHAIN));
     crate::console::step("starting background workers");
 
     // Setup Ctrl+C handler
