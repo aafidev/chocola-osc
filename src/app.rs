@@ -37,6 +37,13 @@ mod updates;
 
 
 #[derive(PartialEq, Copy, Clone)]
+enum DownloaderTab {
+    Download,
+    VideoCache,
+    Settings,
+}
+
+#[derive(PartialEq, Copy, Clone)]
 pub enum LibraryTab {
     Search,
     Playlists,
@@ -255,7 +262,9 @@ pub struct AppMonitor {
     media_polled_at: Instant,
     spotify_update_receiver: Option<std::sync::mpsc::Receiver<Option<crate::rspotify::NowPlayingInfo>>>,
 
-    pub youtube_url: String,
+    /// The Downloader box: a link to download or words to search.
+    pub dl_input: String,
+    downloader_tab: DownloaderTab,
     /// Live download jobs, newest last.
     pub download_jobs: Vec<DownloadJob>,
     pub dl_settings: crate::ytdl::Settings,
@@ -268,7 +277,6 @@ pub struct AppMonitor {
     /// (read at, file count, bytes) of the cache folder.
     video_cache_usage: Option<(f64, usize, u64)>,
 
-    pub yt_search_query: String,
     pub yt_search_results: Vec<YouTubeVideo>,
     pub yt_search_status: String,
     pub yt_search_result_receiver: Option<std::sync::mpsc::Receiver<Result<Vec<YouTubeVideo>, String>>>,
@@ -887,7 +895,8 @@ impl Default for AppMonitor {
             media_polled_at: Instant::now(),
             spotify_update_receiver: Some(spotify_update_receiver),
 
-            youtube_url: String::new(),
+            dl_input: String::new(),
+            downloader_tab: DownloaderTab::Download,
             download_jobs: Vec::new(),
             dl_settings: crate::ytdl::Settings::load(),
             yt_search_engine: crate::ytdl::SearchEngine::YouTube,
@@ -897,7 +906,6 @@ impl Default for AppMonitor {
             video_cache_log: Vec::new(),
             video_cache_usage: None,
 
-            yt_search_query: String::new(),
             yt_search_results: Vec::new(),
             yt_search_status: String::new(),
             yt_search_result_receiver: None,
@@ -1689,163 +1697,27 @@ impl eframe::App for AppMonitor {
                             "Download audio from YouTube, SoundCloud, Bandcamp — any site yt-dlp supports.",
                         ));
                         ui.add_space(10.0);
-
-                        self.download_folder_card(ui);
-                        ui.add_space(12.0);
-
-                        card_frame().show(ui, |ui| {
-                            ui.label(overline("PASTE A LINK"));
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                let url = self.youtube_url.trim().to_string();
-                                let pill_w = if url.is_empty() { 0.0 } else { 90.0 };
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.youtube_url)
-                                        .hint_text("https://youtube.com/watch?v=…  ·  https://soundcloud.com/…")
-                                        .desired_width(ui.available_width() - 130.0 - pill_w),
-                                );
-                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if !url.is_empty() {
-                                    platform_pill(ui, crate::ytdl::platform(&url));
+                        ui.horizontal(|ui| {
+                            for (tab, label) in [
+                                (DownloaderTab::Download, "\u{F01DA}  Download"),
+                                (DownloaderTab::VideoCache, "\u{F0567}  VRChat video cache"),
+                                (DownloaderTab::Settings, "\u{F0493}  Settings"),
+                            ] {
+                                if chip(ui, label, self.downloader_tab == tab).clicked() {
+                                    self.downloader_tab = tab;
                                 }
-                                let go = ui
-                                    .add_enabled(!url.is_empty(), egui::Button::new("\u{F01DA}  Download"))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked();
-                                if (go || enter) && !url.is_empty() && self.spawn_download(url, None) {
-                                    self.youtube_url.clear();
-                                }
-                            });
-                        });
-
-                        ui.add_space(12.0);
-
-                        card_frame().show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(overline("DOWNLOADS"));
-                            ui.add_space(6.0);
-                            if self.download_jobs.is_empty() {
-                                ui.label(label_dim("Nothing downloading yet — paste a link or search below."));
-                            }
-                            let now = ui.input(|i| i.time);
-                            for (i, job) in self.download_jobs.iter().enumerate() {
-                                if i > 0 {
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                }
-                                ui.add_space(4.0);
-                                download_row(ui, job, now);
                             }
                         });
                         ui.add_space(12.0);
-
-                        card_frame().show(ui, |ui| {
-                            ui.label(overline("SEARCH"));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                for engine in [
-                                    crate::ytdl::SearchEngine::YouTube,
-                                    crate::ytdl::SearchEngine::SoundCloud,
-                                ] {
-                                    if chip(ui, engine.name(), self.yt_search_engine == engine).clicked() {
-                                        self.yt_search_engine = engine;
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let search_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.yt_search_query)
-                                        .hint_text(format!("Search {}…", self.yt_search_engine.name()))
-                                        .desired_width(ui.available_width() - 110.0),
-                                );
-                                let search_key = search_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if ui.button("  Search").clicked() || search_key {
-                                    let query = self.yt_search_query.trim().to_string();
-                                    if !query.is_empty() {
-                                        let engine = self.yt_search_engine;
-                                        self.yt_search_status =
-                                            format!("Searching {} for \"{}\"…", engine.name(), query);
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        std::thread::spawn(move || {
-                                            let result = crate::ytdl::search(&query, engine, 10).map(|list| {
-                                                list.into_iter()
-                                                    .map(|(title, url)| YouTubeVideo { title, url })
-                                                    .collect::<Vec<_>>()
-                                            });
-                                            let _ = tx.send(result);
-                                        });
-                                        self.yt_search_result_receiver = Some(rx);
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-
-                            if let Some(receiver) = &self.yt_search_result_receiver {
-                                if let Ok(result) = receiver.try_recv() {
-                                    match result {
-                                        Ok(list) => {
-                                            self.yt_search_status =
-                                                format!("{} results", list.len());
-                                            self.yt_search_results = list;
-                                        }
-                                        Err(e) => {
-                                            self.yt_search_results.clear();
-                                            self.yt_search_status = format!("Search failed: {e}");
-                                        }
-                                    }
-                                    self.yt_search_result_receiver = None;
-                                }
+                        match self.downloader_tab {
+                            DownloaderTab::Download => self.downloader_main(ui),
+                            DownloaderTab::VideoCache => self.video_cache_card(ui),
+                            DownloaderTab::Settings => {
+                                self.download_folder_card(ui);
+                                ui.add_space(12.0);
+                                self.youtube_sign_in_card(ui);
                             }
-
-                            if !self.yt_search_status.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(label_dim(&self.yt_search_status));
-                            }
-
-                            ui.add_space(6.0);
-                            let results = self.yt_search_results.clone();
-                            egui::ScrollArea::vertical()
-                                .max_height(240.0)
-                                .show(ui, |ui| {
-                                    for (i, video) in results.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(label_dim(format!("{:>2}.", i + 1)));
-                                            if ui
-                                                .link(egui::RichText::new(&video.title).size(13.0))
-                                                .on_hover_text(&video.url)
-                                                .clicked()
-                                            {
-                                                let _ = open::that(&video.url);
-                                            }
-                                            if ui
-                                                .small_button("⬇")
-                                                .on_hover_text("Download to your download folder")
-                                                .clicked()
-                                            {
-                                                self.spawn_download(
-                                                    video.url.clone(),
-                                                    Some(video.title.clone()),
-                                                );
-                                            }
-                                            if ui
-                                                .small_button("⎘")
-                                                .on_hover_text("Copy link")
-                                                .clicked()
-                                            {
-                                                ctx.copy_text(video.url.clone());
-                                            }
-                                        });
-                                        ui.separator();
-                                    }
-                                });
-                        });
-
-                        ui.add_space(12.0);
-                        self.video_cache_card(ui);
-                        ui.add_space(12.0);
-                        self.youtube_sign_in_card(ui);
+                        }
                     }
                 });
             });
@@ -1919,6 +1791,142 @@ impl AppMonitor {
         self.dl_settings.output_dir = dir.display().to_string();
         self.dl_settings.save();
         true
+    }
+
+    /// The Download tab: one box that downloads a pasted link or searches
+    /// for anything else, then live downloads and search results.
+    fn downloader_main(&mut self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(overline("PASTE A LINK OR SEARCH"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for engine in [crate::ytdl::SearchEngine::SoundCloud, crate::ytdl::SearchEngine::YouTube] {
+                        if chip(ui, engine.name(), self.yt_search_engine == engine).on_hover_text("Where searches look").clicked() {
+                            self.yt_search_engine = engine;
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let input = self.dl_input.trim().to_string();
+            let is_link = crate::ytdl::check_url(&input).is_ok();
+            let mut submit = false;
+            ui.horizontal(|ui| {
+                let pill_w = if is_link { 90.0 } else { 0.0 };
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.dl_input)
+                        .hint_text(format!("https://youtube.com/watch?v=…  or search {}", self.yt_search_engine.name()))
+                        .desired_width(ui.available_width() - 104.0 - pill_w),
+                );
+                submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if is_link {
+                    platform_pill(ui, crate::ytdl::platform(&input));
+                }
+                let label = if is_link { "\u{F01DA}  Download" } else { "\u{F0349}  Search" };
+                submit |= ui
+                    .add_enabled(!input.is_empty(), egui::Button::new(label))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            });
+            if submit && !input.is_empty() {
+                if is_link {
+                    if self.spawn_download(input, None) {
+                        self.dl_input.clear();
+                    }
+                } else {
+                    let engine = self.yt_search_engine;
+                    self.yt_search_status = format!("Searching {} for \"{}\"…", engine.name(), input);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let result = crate::ytdl::search(&input, engine, 10)
+                            .map(|list| list.into_iter().map(|(title, url)| YouTubeVideo { title, url }).collect::<Vec<_>>());
+                        let _ = tx.send(result);
+                    });
+                    self.yt_search_result_receiver = Some(rx);
+                }
+            }
+            ui.add_space(6.0);
+            let saving_to = match self.dl_settings.folder() {
+                Some(dir) => format!("Saving to {} · change in Settings", dir.display()),
+                None => "You'll pick a folder on your first download.".to_string(),
+            };
+            ui.add(egui::Label::new(label_dim(saving_to)).truncate(true));
+        });
+
+        if !self.download_jobs.is_empty() {
+            ui.add_space(12.0);
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(overline("DOWNLOADS"));
+                ui.add_space(6.0);
+                let now = ui.input(|i| i.time);
+                for (i, job) in self.download_jobs.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(4.0);
+                        ui.separator();
+                    }
+                    ui.add_space(4.0);
+                    download_row(ui, job, now);
+                }
+            });
+        }
+
+        if let Some(receiver) = &self.yt_search_result_receiver {
+            if let Ok(result) = receiver.try_recv() {
+                match result {
+                    Ok(list) => {
+                        self.yt_search_status = format!("{} results", list.len());
+                        self.yt_search_results = list;
+                    }
+                    Err(e) => {
+                        self.yt_search_results.clear();
+                        self.yt_search_status = format!("Search failed: {e}");
+                    }
+                }
+                self.yt_search_result_receiver = None;
+            }
+        }
+        if self.yt_search_status.is_empty() && self.yt_search_results.is_empty() {
+            return;
+        }
+        ui.add_space(12.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(overline("RESULTS"));
+                ui.label(label_dim(&self.yt_search_status));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Clear").clicked() {
+                        self.yt_search_results.clear();
+                        self.yt_search_status.clear();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let results = self.yt_search_results.clone();
+            for (i, video) in results.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(label_dim(format!("{:>2}.", i + 1)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("\u{F018F}").on_hover_text("Copy link").clicked() {
+                            ui.ctx().copy_text(video.url.clone());
+                        }
+                        if ui.small_button("\u{F01DA}").on_hover_text("Download to your download folder").clicked() {
+                            self.spawn_download(video.url.clone(), Some(video.title.clone()));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if ui.add(egui::Link::new(egui::RichText::new(&video.title).size(13.0))).on_hover_text(&video.url).clicked() {
+                                let _ = open::that(&video.url);
+                            }
+                        });
+                    });
+                });
+            }
+        });
     }
 
     /// Where downloads go: the chosen folder with Change / Open, or a prompt

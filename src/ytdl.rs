@@ -311,7 +311,7 @@ pub fn get_title(url: &str) -> Result<String, String> {
 }
 
 /// Shown instead of YouTube's bot check, which only a sign-in gets past.
-pub const BOT_CHECK: &str = "YouTube wants a sign-in for this (\"confirm you're not a bot\"). Add or refresh YouTube sign-in on Chocola's Downloader page (YouTube sign-in).";
+pub const BOT_CHECK: &str = "YouTube wants a sign-in for this (\"confirm you're not a bot\"). Add or refresh YouTube sign-in in Chocola under Downloader → Settings → YouTube sign-in.";
 
 /// yt-dlp's actual error: the last ERROR line, else the first non-empty one.
 pub(crate) fn first_line(stderr: &[u8]) -> String {
