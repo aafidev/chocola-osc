@@ -6,6 +6,7 @@ mod ytdl;
 mod weather;
 mod media;
 mod video_cache;
+mod vrchat_log;
 mod win_util;
 mod track_info;
 mod fonts;

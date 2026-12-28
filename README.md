@@ -32,7 +32,7 @@ Smaller things:
 
 - Weather in the chatbox.
 - An audio downloader for anything yt-dlp supports, with optional progress in the chatbox.
-- A VRChat video cache: flip one switch on the Downloader page. Videos you've watched before then load straight from your PC instead of streaming, and new ones save to `Videos\VRChat Video Cache` the first time they play. It works like [VRCVideoCacher](https://github.com/EllyVR/VRCVideoCacher): Chocola stands in for VRChat's `yt-dlp.exe` and keeps the real one next to it. Videos still play normally when Chocola is closed, and turning the switch off puts VRChat's file back.
+- A VRChat video cache: flip one switch on the Downloader page. Videos you've watched before then load straight from your PC instead of streaming, and new ones save to `Videos\VRChat Video Cache` the first time they play. It works like [VRCVideoCacher](https://github.com/EllyVR/VRCVideoCacher): Chocola stands in for VRChat's `yt-dlp.exe` and keeps the real one next to it. Videos still play normally when Chocola is closed, and turning the switch off puts VRChat's file back. The cache tab shows who queued each video and in which world (when the world's player logs it, as ProTV and USharpVideo do), and deletes videos nobody has played for a week, 30 days, 3 months or a year — your pick.
 - VR battery levels sent to Home Assistant, with two blueprints (stop charging when full, charge after a session). Settings → Home Assistant.
 - Nine themes. Switching between them fades instead of snapping.
 - Fonts that cover Japanese, Chinese, Korean, Thai and emoji.
@@ -61,7 +61,7 @@ Some features need something extra:
 | Spotify control | Your own Spotify app (see below) |
 | Weather | A free [OpenWeatherMap](https://openweathermap.org/api) key |
 | Audio downloads | [yt-dlp](https://github.com/yt-dlp/yt-dlp) and ffmpeg on `PATH` |
-| Video cache | Nothing extra: it uses VRChat's own yt-dlp. ffmpeg on `PATH` gets you full-quality YouTube |
+| Video cache | Saved videos play with nothing extra. Saving new ones needs yt-dlp on `PATH` (`winget install yt-dlp`); VRChat's copy is a cut-down build that can't download. ffmpeg on `PATH` gets you full-quality YouTube |
 | VR batteries in Home Assistant | A Home Assistant URL and long-lived access token |
 
 ## Setup

@@ -157,7 +157,7 @@ fn kind_style(k: FeedKind) -> (&'static str, egui::Color32) {
 }
 
 /// "just now", "5m", "3h", "2d" — compact age for lists.
-fn ago_short(secs: i64) -> String {
+pub(super) fn ago_short(secs: i64) -> String {
     match secs.max(0) {
         s if s < 60 => "now".into(),
         s if s < 3600 => format!("{}m", s / 60),
@@ -204,7 +204,7 @@ fn secs_since(ts: &str) -> Option<i64> {
 }
 
 /// Round avatar (image or initial) with a status ring.
-fn avatar(ui: &egui::Ui, center: egui::Pos2, radius: f32, tex: Option<&egui::TextureHandle>, initial: &str, ring: Option<egui::Color32>) {
+pub(super) fn avatar(ui: &egui::Ui, center: egui::Pos2, radius: f32, tex: Option<&egui::TextureHandle>, initial: &str, ring: Option<egui::Color32>) {
     let p = ui.painter();
     let inner = if ring.is_some() { radius - 3.0 } else { radius };
     if let Some(c) = ring {
@@ -276,6 +276,17 @@ impl AppMonitor {
     fn friend_image(&mut self, f: &VRChatFriend) -> Option<egui::TextureHandle> {
         let (key, url) = (f.cache_key(), f.best_image_url().to_string());
         self.image(&key, &url)
+    }
+
+    /// Photo of a friend by VRChat display name (None for strangers).
+    pub(super) fn person_image(&mut self, display_name: &str) -> Option<egui::TextureHandle> {
+        let friend = self
+            .vrchat_vrc_friends
+            .iter()
+            .chain(self.social.offline.iter())
+            .find(|f| f.display_name == display_name)
+            .cloned()?;
+        self.friend_image(&friend)
     }
 
     fn world_image(&mut self, world_id: &str) -> Option<egui::TextureHandle> {

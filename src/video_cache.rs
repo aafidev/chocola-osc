@@ -52,11 +52,19 @@ pub fn enabled_flag() -> &'static AtomicBool {
 }
 
 /// Persisted like the downloader's settings, in `%APPDATA%\Chocola\video_cache.json`.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub enabled: bool,
     pub cache_dir: String,
+    /// Videos not played for this many days are deleted; 0 keeps them forever.
+    pub keep_days: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { enabled: false, cache_dir: String::new(), keep_days: 30 }
+    }
 }
 
 impl Settings {
@@ -132,9 +140,24 @@ pub fn spawn(event_tx: Sender<Event>) {
     std::thread::Builder::new()
         .name("chocola-video-cache".into())
         .spawn(move || {
+            crate::vrchat_log::spawn();
             let mut server_up = false;
+            let mut last_purge: Option<Instant> = None;
             loop {
                 if enabled_flag().load(Ordering::Relaxed) {
+                    if last_purge.map_or(true, |t| t.elapsed() > PURGE_EVERY) {
+                        last_purge = Some(Instant::now());
+                        let s = Settings::load();
+                        if let (Some(dir), true) = (s.folder(), s.keep_days > 0) {
+                            let (n, bytes) = purge(&dir, s.keep_days);
+                            if n > 0 {
+                                println!("[VideoCache] Removed {n} video(s) unplayed for {} days ({} MB)", s.keep_days, bytes >> 20);
+                            }
+                        }
+                        if let (Some(dir), true) = (s.folder(), crate::ytdl::yt_dlp_path().is_some()) {
+                            std::thread::spawn(move || backfill_titles(&dir));
+                        }
+                    }
                     if !server_up {
                         match TcpListener::bind(("127.0.0.1", PORT)) {
                             Ok(listener) => {
@@ -175,17 +198,6 @@ pub fn vrchat_dir() -> Option<PathBuf> {
 
 fn tools_dir() -> Option<PathBuf> {
     Some(vrchat_dir()?.join("Tools"))
-}
-
-/// VRChat's real yt-dlp, wherever it is right now (never our stub).
-pub fn vrchat_ytdlp() -> Option<PathBuf> {
-    let tools = tools_dir()?;
-    let real = tools.join(REAL_YTDLP);
-    if real.is_file() {
-        return Some(real);
-    }
-    let plain = tools.join("yt-dlp.exe");
-    plain.is_file().then_some(plain)
 }
 
 fn is_chocola(bytes: &[u8]) -> bool {
@@ -390,8 +402,17 @@ fn handle(mut s: TcpStream, tx: &Sender<Event>) -> std::io::Result<()> {
             if crate::ytdl::check_url(&url).is_err() {
                 return respond(&mut s, "204 No Content", "");
             }
-            if let Some(path) = find_cached(&dir, &cache_key(&url)) {
+            let key = cache_key(&url);
+            if let Some(path) = find_cached(&dir, &key) {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                update_index(&dir, |index| {
+                    let meta = index.entry(key).or_default();
+                    if meta.url.is_empty() {
+                        meta.url = url.clone();
+                    }
+                    meta.last_played = now();
+                    meta.plays += 1;
+                });
                 let _ = tx.send(Event::Served { url, path });
                 return respond(&mut s, "200 OK", &format!("http://localhost:{PORT}/v/{name}"));
             }
@@ -487,7 +508,7 @@ fn youtube_id(url: &str) -> Option<String> {
 }
 
 /// Stable file stem for a URL: `yt-<id>` for YouTube, else a URL hash.
-fn cache_key(url: &str) -> String {
+pub fn cache_key(url: &str) -> String {
     if let Some(id) = youtube_id(url) {
         return format!("yt-{id}");
     }
@@ -551,6 +572,60 @@ fn queue_download(url: String, dir: PathBuf, tx: Sender<Event>) {
 
 /// Longest video worth caching.
 const MAX_SECS: u32 = 3 * 3600;
+/// Marks the metadata line among yt-dlp's other output.
+const META_TAG: &str = "CHOCOLA-META";
+/// What that line carries; [`fill_meta`] reads it back. Title last, so a
+/// tab in a title can't shift the other fields.
+const META_FIELDS: &str = "%(duration|0)s\t%(channel,uploader|)s\t%(title)s";
+
+/// Copies the tagged metadata line from yt-dlp's stdout into `meta`.
+fn fill_meta(meta: &mut Meta, stdout: &str) {
+    let Some(line) = stdout.lines().find_map(|l| l.trim_end().strip_prefix(META_TAG)?.strip_prefix('\t')) else { return };
+    let mut fields = line.splitn(3, '\t');
+    meta.duration_secs = fields.next().and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0) as u64;
+    meta.channel = fields.next().unwrap_or("").chars().take(100).collect();
+    meta.title = fields.next().unwrap_or("").chars().take(200).collect();
+}
+
+/// Looks up titles for saved videos the index has none for (saved by older
+/// versions, or a site that gave none). A few per pass, one at a time;
+/// YouTube links can be rebuilt from the key, others need the saved URL.
+fn backfill_titles(dir: &Path) {
+    let missing: Vec<(String, String)> = library(dir)
+        .into_iter()
+        .filter(|v| v.meta.title.is_empty())
+        .filter_map(|v| {
+            let url = match v.key.strip_prefix("yt-") {
+                Some(id) => format!("https://www.youtube.com/watch?v={id}"),
+                None => v.meta.url.clone(),
+            };
+            crate::ytdl::check_url(&url).is_ok().then_some((v.key, url))
+        })
+        .take(10)
+        .collect();
+    for (key, url) in missing {
+        let (mut cmd, _jar) = crate::ytdl::yt_dlp();
+        cmd.arg("--skip-download").arg("--no-playlist").arg("--print").arg(format!("{META_TAG}\t{META_FIELDS}")).arg("--").arg(&url);
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let Ok(out) = cmd.output() else { return };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let asked = requester(&url);
+        update_index(dir, |index| {
+            let meta = index.entry(key).or_default();
+            if meta.url.is_empty() {
+                meta.url = url;
+            }
+            fill_meta(meta, &stdout);
+            if let (true, Some(r)) = (meta.requested_by.is_empty(), asked) {
+                meta.requested_by = r.user;
+                meta.world = r.world;
+            }
+        });
+    }
+}
 
 fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -565,6 +640,9 @@ fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     }
     // Live streams never end, and multi-hour loops would fill the disk.
     cmd.arg("--match-filter").arg(format!("!is_live & duration <? {MAX_SECS}"));
+    // One tagged line with what the library shows; --no-quiet keeps the
+    // "does not pass filter" note that --print would otherwise silence.
+    cmd.arg("--no-quiet").arg("--no-progress").arg("--print").arg(format!("after_move:{META_TAG}\t{META_FIELDS}"));
     cmd.arg("--no-playlist").arg("-o").arg(dir.join(format!("{key}.%(ext)s")));
     cmd.arg("--").arg(url);
     {
@@ -575,8 +653,23 @@ fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     if !out.status.success() {
         return Err(crate::ytdl::first_line(&out.stderr));
     }
-    find_cached(dir, key).ok_or_else(|| {
-        if String::from_utf8_lossy(&out.stdout).contains("does not pass filter") {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let found = find_cached(dir, key);
+    if found.is_some() {
+        let asked = requester(url);
+        update_index(dir, |index| {
+            let meta = index.entry(key.to_string()).or_default();
+            meta.url = url.to_string();
+            meta.added = now();
+            fill_meta(meta, &stdout);
+            if let Some(r) = asked {
+                meta.requested_by = r.user;
+                meta.world = r.world;
+            }
+        });
+    }
+    found.ok_or_else(|| {
+        if stdout.contains("does not pass filter") {
             format!("Live streams and videos over {} hours aren't cached.", MAX_SECS / 3600)
         } else {
             "yt-dlp finished but saved no playable file.".to_string()
@@ -584,16 +677,152 @@ fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// (file count, total bytes) of the cache folder, for the UI.
-pub fn usage(dir: &Path) -> (usize, u64) {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()))
-                .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
-        })
-        .unwrap_or((0, 0))
+fn now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
+
+/// Who queued this video in VRChat, newest first (None if the world's
+/// player doesn't log names).
+pub fn requester(url: &str) -> Option<crate::vrchat_log::Request> {
+    let key = cache_key(url);
+    crate::vrchat_log::recent().into_iter().find(|r| cache_key(&r.url) == key)
+}
+
+// ── Library: what's saved, with details for the UI ──────────────────────────
+
+/// What Chocola knows about a cached video, kept in the cache folder's
+/// [`INDEX_FILE`] so it moves with the folder.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_secs: u64,
+    /// VRChat display name of whoever first queued it ("" if unknown).
+    pub requested_by: String,
+    pub world: String,
+    /// Unix seconds.
+    pub added: u64,
+    pub last_played: u64,
+    pub plays: u32,
+}
+
+const INDEX_FILE: &str = "chocola-index.json";
+
+/// The loaded index and the folder it belongs to.
+static INDEX: Mutex<Option<(PathBuf, HashMap<String, Meta>)>> = Mutex::new(None);
+
+fn with_index<R>(dir: &Path, f: impl FnOnce(&mut HashMap<String, Meta>) -> R) -> Option<R> {
+    let mut guard = INDEX.lock().ok()?;
+    if guard.as_ref().map_or(true, |(d, _)| d != dir) {
+        let index = std::fs::read(dir.join(INDEX_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        *guard = Some((dir.to_path_buf(), index));
+    }
+    guard.as_mut().map(|(_, index)| f(index))
+}
+
+/// Changes the index and writes it (temp file + rename, so a crash can't
+/// leave half a file).
+fn update_index(dir: &Path, f: impl FnOnce(&mut HashMap<String, Meta>)) {
+    with_index(dir, |index| {
+        f(index);
+        let Ok(json) = serde_json::to_vec_pretty(index) else { return };
+        let tmp = dir.join(format!("{INDEX_FILE}.tmp"));
+        if std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, dir.join(INDEX_FILE))).is_err() {
+            eprintln!("[VideoCache] Couldn't save the cache index");
+        }
+    });
+}
+
+/// One saved video.
+#[derive(Clone, Debug)]
+pub struct Video {
+    pub key: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub meta: Meta,
+    /// Last played, else saved, else the file's own time (unix seconds).
+    pub last_used: u64,
+}
+
+/// Keys Chocola makes ([`cache_key`]): only these files are ever listed or
+/// deleted, so a folder shared with other files is safe.
+fn is_cache_key(stem: &str) -> bool {
+    let yt = stem.strip_prefix("yt-").is_some_and(|id| id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    yt || (stem.len() == 16 && stem.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Every saved video, most recently used first.
+pub fn library(dir: &Path) -> Vec<Video> {
+    let index = with_index(dir, |i| i.clone()).unwrap_or_default();
+    let mut videos: Vec<Video> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let (stem, _) = name.rsplit_once('.')?;
+            if !safe_name(&name) || !is_cache_key(stem) {
+                return None;
+            }
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            let meta = index.get(stem).cloned().unwrap_or_default();
+            let file_time = m.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+            let last_used = meta.last_played.max(meta.added).max(if meta.added == 0 { file_time } else { 0 });
+            Some(Video { key: stem.to_string(), path: e.path(), bytes: m.len(), meta, last_used })
+        })
+        .collect();
+    videos.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+    videos
+}
+
+/// Deletes one saved video and its details.
+pub fn remove(dir: &Path, key: &str) -> std::io::Result<()> {
+    if !is_cache_key(key) {
+        return Ok(());
+    }
+    if let Some(path) = find_cached(dir, key) {
+        std::fs::remove_file(path)?;
+    }
+    update_index(dir, |index| {
+        index.remove(key);
+    });
+    Ok(())
+}
+
+/// Deletes videos unused for `keep_days` (every video when 0 — "clear all"),
+/// plus yt-dlp leftovers of downloads that died over a day ago. Never
+/// touches a download in progress or files Chocola didn't make. Returns
+/// (videos removed, bytes freed).
+pub fn purge(dir: &Path, keep_days: u32) -> (usize, u64) {
+    let cutoff = now().saturating_sub(u64::from(keep_days) * 86_400);
+    let busy: Vec<String> = JOBS
+        .lock()
+        .map(|j| j.as_ref().map(|m| m.iter().filter(|(_, f)| f.is_none()).map(|(k, _)| k.clone()).collect()).unwrap_or_default())
+        .unwrap_or_default();
+    let (mut n, mut bytes) = (0, 0);
+    for v in library(dir) {
+        if (keep_days == 0 || v.last_used < cutoff) && !busy.contains(&v.key) && remove(dir, &v.key).is_ok() {
+            n += 1;
+            bytes += v.bytes;
+        }
+    }
+    // `<key>.f137.mp4.part`, `<key>.temp.mp4`, `<key>.ytdl`, …
+    let day_ago = SystemTime::now() - Duration::from_secs(86_400);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((stem, _)) = name.split_once('.') else { continue };
+        let stale = e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < day_ago);
+        if is_cache_key(stem) && !safe_name(&name) && name != INDEX_FILE && stale && !busy.iter().any(|k| k == stem) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    (n, bytes)
+}
+
+/// How often the age limit is applied while the cache is on.
+const PURGE_EVERY: Duration = Duration::from_secs(3600);
 
 #[cfg(test)]
 mod tests {
@@ -636,6 +865,28 @@ mod tests {
         assert_eq!(entry(), Some(Some(failed_at)), "still cooling down: no new download");
         retry_failed();
         assert_eq!(entry(), None);
+    }
+
+    #[test]
+    fn purge_removes_only_old_chocola_files() {
+        let dir = std::env::temp_dir().join(format!("chocola-purge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["yt-dQw4w9WgXcQ.mp4", "yt-aaaaaaaaaaa.mp4", "74e162c4771d9cd4.webm", "my holiday.mp4", "notes.txt"] {
+            std::fs::write(dir.join(f), b"12345").unwrap();
+        }
+        update_index(&dir, |i| {
+            i.insert("yt-dQw4w9WgXcQ".into(), Meta { title: "Old".into(), added: 1, last_played: now() - 40 * 86_400, ..Default::default() });
+            i.insert("yt-aaaaaaaaaaa".into(), Meta { title: "Fresh".into(), added: now() - 2 * 86_400, ..Default::default() });
+        });
+        let lib = library(&dir);
+        assert_eq!(lib.len(), 3, "only Chocola's files are listed");
+        assert_eq!(purge(&dir, 30), (1, 5), "only the video unplayed for 40 days goes");
+        assert!(!dir.join("yt-dQw4w9WgXcQ.mp4").exists() && dir.join("yt-aaaaaaaaaaa.mp4").exists());
+        assert!(with_index(&dir, |i| !i.contains_key("yt-dQw4w9WgXcQ")).unwrap());
+        assert_eq!(purge(&dir, 0).0, 2, "clear all");
+        assert!(dir.join("my holiday.mp4").exists() && dir.join("notes.txt").exists(), "other files are never touched");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

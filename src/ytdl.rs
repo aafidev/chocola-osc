@@ -22,10 +22,11 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The yt-dlp to run: the user's own on `PATH`, else the copy VRChat keeps
-/// for its video players (there once VRChat has run). None when neither exists.
+/// The yt-dlp to run: the user's own on `PATH`. VRChat's copy is no
+/// substitute: its build has most options removed (`-o`, `--print`,
+/// `--cookies`, …) and exits with "no such option".
 pub fn yt_dlp_path() -> Option<PathBuf> {
-    on_path("yt-dlp.exe").or_else(crate::video_cache::vrchat_ytdlp)
+    on_path("yt-dlp.exe")
 }
 
 /// Whether ffmpeg is available (lets yt-dlp merge separate video + audio).
@@ -38,15 +39,11 @@ pub fn has_ffmpeg() -> bool {
 /// start" error). Keep the jar alive until the command has finished.
 pub fn yt_dlp() -> (Command, Option<CookieJar>) {
     let mut cmd = Command::new(yt_dlp_path().unwrap_or_else(|| PathBuf::from("yt-dlp")));
-    let jar = if can_sign_in() { add_cookies(&mut cmd) } else { None };
+    // Piped output is otherwise in the Windows codepage, which drops
+    // Japanese/Korean/… titles (PYTHONIOENCODING doesn't reach yt-dlp.exe).
+    cmd.arg("--encoding").arg("utf-8");
+    let jar = add_cookies(&mut cmd);
     (cmd, jar)
-}
-
-/// Whether yt-dlp runs can carry a YouTube sign-in. Only the user's own
-/// yt-dlp can: VRChat's build has every cookie option removed and exits
-/// with "no such option: --cookies".
-pub fn can_sign_in() -> bool {
-    on_path("yt-dlp.exe").is_some()
 }
 
 // ── YouTube sign-in (cookies) ───────────────────────────────────────────────

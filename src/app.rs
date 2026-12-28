@@ -34,9 +34,10 @@ mod home_assistant;
 #[cfg(feature = "dev")]
 mod dev_page;
 mod updates;
+mod video_cache_page;
 
 
-#[derive(PartialEq, Copy, Clone)]
+#[derive(PartialEq, Copy, Clone, Hash)]
 enum DownloaderTab {
     Download,
     VideoCache,
@@ -273,9 +274,11 @@ pub struct AppMonitor {
     pub video_cache_settings: crate::video_cache::Settings,
     video_cache_receiver: std::sync::mpsc::Receiver<crate::video_cache::Event>,
     /// Recent cache activity, newest first, capped for display.
-    pub video_cache_log: Vec<crate::video_cache::Event>,
+    /// (unix seconds, event), newest first.
+    pub video_cache_log: Vec<(u64, crate::video_cache::Event)>,
     /// (read at, file count, bytes) of the cache folder.
-    video_cache_usage: Option<(f64, usize, u64)>,
+    /// (ctx time read, saved videos), refreshed every few seconds.
+    video_cache_library: Option<(f64, Vec<crate::video_cache::Video>)>,
 
     pub yt_search_results: Vec<YouTubeVideo>,
     pub yt_search_status: String,
@@ -904,7 +907,7 @@ impl Default for AppMonitor {
             video_cache_settings: crate::video_cache::Settings::load(),
             video_cache_receiver: video_cache_rx,
             video_cache_log: Vec::new(),
-            video_cache_usage: None,
+            video_cache_library: None,
 
             yt_search_results: Vec::new(),
             yt_search_status: String::new(),
@@ -1263,10 +1266,11 @@ impl eframe::App for AppMonitor {
         while let Ok(ev) = self.video_cache_receiver.try_recv() {
             use crate::video_cache::Event;
             if let Event::Cached { url, .. } | Event::Failed { url, .. } = &ev {
-                self.video_cache_log.retain(|e| !matches!(e, Event::Queued { url: u } if u == url));
-                self.video_cache_usage = None;
+                self.video_cache_log.retain(|(_, e)| !matches!(e, Event::Queued { url: u } if u == url));
+                self.video_cache_library = None;
             }
-            self.video_cache_log.insert(0, ev);
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            self.video_cache_log.insert(0, (at, ev));
         }
         self.video_cache_log.truncate(20);
 
@@ -1709,15 +1713,17 @@ impl eframe::App for AppMonitor {
                             }
                         });
                         ui.add_space(12.0);
-                        match self.downloader_tab {
+                        // Heading and tabs stay put; the tab's cards scroll.
+                        let tab = self.downloader_tab;
+                        egui::ScrollArea::vertical().id_source(("downloader", tab)).auto_shrink([false, false]).show(ui, |ui| match tab {
                             DownloaderTab::Download => self.downloader_main(ui),
-                            DownloaderTab::VideoCache => self.video_cache_card(ui),
+                            DownloaderTab::VideoCache => self.video_cache_page(ui),
                             DownloaderTab::Settings => {
                                 self.download_folder_card(ui);
                                 ui.add_space(12.0);
                                 self.youtube_sign_in_card(ui);
                             }
-                        }
+                        });
                     }
                 });
             });
@@ -1985,21 +1991,6 @@ impl AppMonitor {
         });
     }
 
-    /// Asks where cached VRChat videos go. Returns whether one was chosen.
-    fn pick_video_cache_folder(&mut self) -> bool {
-        let mut dialog = rfd::FileDialog::new().set_title("Where should Chocola cache VRChat videos?");
-        let start = self.video_cache_settings.folder().filter(|p| p.is_dir()).or_else(|| {
-            std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Videos")).filter(|p| p.is_dir())
-        });
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(dir) = dialog.pick_folder() else { return false };
-        self.video_cache_settings.cache_dir = dir.display().to_string();
-        self.video_cache_settings.save();
-        true
-    }
-
     /// Where yt-dlp gets YouTube cookies, for the downloader and the video
     /// cache: gets past "confirm you're not a bot".
     fn youtube_sign_in_card(&mut self, ui: &mut egui::Ui) {
@@ -2020,8 +2011,8 @@ impl AppMonitor {
                 ui.painter().circle_filled(dot.center(), 4.0, color);
                 ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(t().text)).wrap(true));
             });
-            if current != Cookies::None && !crate::ytdl::can_sign_in() {
-                ui.label(egui::RichText::new("Not in use yet: VRChat's copy of yt-dlp can't sign in. Install your own (winget install yt-dlp) and restart Chocola.").size(12.5).color(t().accent_light));
+            if current != Cookies::None && crate::ytdl::yt_dlp_path().is_none() {
+                ui.label(egui::RichText::new("Not in use yet: this needs yt-dlp (winget install yt-dlp), then restart Chocola. VRChat's copy can't sign in.").size(12.5).color(t().accent_light));
             }
             ui.add_space(2.0);
             ui.label(label_dim(
@@ -2056,117 +2047,6 @@ impl AppMonitor {
             }
             if let Some(note) = ui.data(|d| d.get_temp::<String>(note_id)).filter(|n| !n.is_empty()) {
                 ui.label(label_dim(note));
-            }
-        });
-    }
-
-    /// One switch to start saving the videos VRChat worlds play; folder,
-    /// tools and recent activity show once it's on.
-    fn video_cache_card(&mut self, ui: &mut egui::Ui) {
-        use crate::video_cache::Event;
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(overline("VRCHAT VIDEO CACHE"));
-            ui.add_space(8.0);
-            let mut enabled = self.video_cache_settings.enabled;
-            if switch(ui, &mut enabled, "Cache videos that play in VRChat").changed() {
-                self.video_cache_settings.enabled = enabled;
-                self.video_cache_settings.save();
-                self.video_cache_usage = None;
-            }
-            ui.add_space(2.0);
-            ui.label(label_dim(
-                "Videos you've watched before load straight from your PC, and new ones save in the background the first time they play.",
-            ));
-            if !enabled {
-                return;
-            }
-            let folder = self.video_cache_settings.folder();
-            let yt_dlp = crate::ytdl::yt_dlp_path();
-            ui.add_space(12.0);
-
-            // Status line: working, or exactly what's missing.
-            ui.horizontal(|ui| {
-                use crate::video_cache::State;
-                let state = crate::video_cache::state();
-                let (color, text) = match (&folder, &state) {
-                    (None, _) => (t().text_muted, "Pick a folder to save videos in.".to_string()),
-                    (_, State::Error(e)) => (t().text_muted, e.clone()),
-                    (_, State::WaitingForVrchat) => (t().text_muted, "Start VRChat once so it sets up its video tools; Chocola hooks in by itself.".to_string()),
-                    (_, State::Off) => (t().text_muted, "Starting…".to_string()),
-                    (_, State::Active) if yt_dlp.is_none() => (t().text_muted, "Needs yt-dlp to save new videos.".to_string()),
-                    (_, State::Active) => (t().accent, "Active. VRChat checks here before streaming a video.".to_string()),
-                };
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.0, color);
-                ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(t().text)).wrap(true));
-            });
-            if yt_dlp.is_some() && !crate::ytdl::has_ffmpeg() {
-                ui.label(label_dim("Without ffmpeg, YouTube videos save at up to 360p. Install ffmpeg for full quality."));
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("\u{F024B}").size(16.0).color(t().accent));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if folder.is_some() { "Change…" } else { "Choose folder…" };
-                    if ui.button(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.pick_video_cache_folder();
-                        self.video_cache_usage = None;
-                    }
-                    if let Some(dir) = &folder {
-                        if ui.button("\u{F0770}  Open").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            let _ = std::fs::create_dir_all(dir);
-                            let _ = open::that(dir);
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(dir.display().to_string()).size(13.0).color(t().text)).truncate(true))
-                                .on_hover_text(dir.display().to_string());
-                        });
-                    }
-                });
-            });
-
-            // Folder usage, re-read every few seconds (not every frame).
-            if let Some(dir) = &folder {
-                let now = ui.input(|i| i.time);
-                if self.video_cache_usage.map_or(true, |(at, ..)| now - at > 5.0) {
-                    let (n, bytes) = crate::video_cache::usage(dir);
-                    self.video_cache_usage = Some((now, n, bytes));
-                }
-                if let Some((_, n, bytes)) = self.video_cache_usage {
-                    let size = if bytes >= 1 << 30 { format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64) } else { format!("{:.0} MB", bytes as f64 / (1u64 << 20) as f64) };
-                    let videos = if n == 1 { "1 video".to_string() } else { format!("{n} videos") };
-                    ui.label(label_dim(format!("{videos} · {size}")));
-                }
-            }
-
-            if !self.video_cache_log.is_empty() {
-                ui.add_space(10.0);
-                ui.label(overline("RECENT"));
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_source("video_cache_log").max_height(132.0).show(ui, |ui| {
-                    for ev in &self.video_cache_log {
-                        let (icon, color, url, note, file) = match ev {
-                            Event::Queued { url } => ("\u{F01DA}", t().text_dim, url, "saving…".to_string(), None),
-                            Event::Cached { url, path } => ("\u{F05E0}", t().accent, url, "saved · click to play".to_string(), Some(path)),
-                            Event::Served { url, path } => ("\u{F040A}", t().accent_light, url, "played from your PC".to_string(), Some(path)),
-                            Event::Failed { url, reason } => ("\u{F0159}", t().text_muted, url, reason.clone(), None),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(icon).size(13.0).color(color));
-                            let short = url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
-                            let resp = ui
-                                .add(egui::Label::new(egui::RichText::new(short).size(12.5).color(t().text)).truncate(true).sense(egui::Sense::click()))
-                                .on_hover_text(format!("{url}\n{note}"));
-                            if let Some(file) = file {
-                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    let _ = open::that(file);
-                                }
-                            }
-                        });
-                    }
-                });
             }
         });
     }
