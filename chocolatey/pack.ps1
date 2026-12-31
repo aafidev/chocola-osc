@@ -22,7 +22,8 @@ $sha = (Get-FileHash $msi -Algorithm SHA256).Hash
 Remove-Item $msi
 Write-Host "SHA256 $sha"
 
-Copy-Item (Join-Path $here 'chocola.nuspec') $out
+$nuspec = [IO.File]::ReadAllText((Join-Path $here 'chocola.nuspec')).Replace('@VERSION@', $Version)
+[IO.File]::WriteAllText((Join-Path $out 'chocola.nuspec'), $nuspec)
 (Get-Content (Join-Path $here 'tools\chocolateyinstall.ps1') -Raw).
   Replace('@VERSION@', $Version).Replace('@SHA256@', $sha) |
   Set-Content (Join-Path $out 'tools\chocolateyinstall.ps1') -NoNewline
