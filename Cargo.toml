@@ -1,6 +1,6 @@
 [package]
 name = "Chocola"
-version = "0.4.20"
+version = "0.4.21"
 edition = "2021"
 license = "MIT"
 authors = ["Aayuri"]
@@ -52,7 +52,8 @@ open = "5.0.0"
 rfd = "0.14.0"
 serde = { version = "1.0.197", features = ["derive"] }
 reqwest = { version = "0.12.3", features = ["blocking", "json", "cookies"] }
-serde_json = "1.0.116"
+# 1.0.157 closes a nesting-limit bypass (RUSTSEC-2026-0650) that crashes the app.
+serde_json = "1.0.157"
 image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
 lazy_static = "1.4.0"
 crossbeam-channel = "0.5.11"
@@ -63,17 +64,16 @@ ab_glyph = "0.2"
 minisign-verify = "0.3"
 # Home Assistant websocket (installs Chocola's blueprints).
 tungstenite = { version = "0.24", features = ["native-tls"] }
-# Dev-only (see [features]): hashes the VRChat account id for the dev allowlist.
-sha2 = { version = "0.10", optional = true }
+# Ties the elevated installer step to the verified update (updater.rs).
+sha2 = "0.10"
 egui_commonmark = { version = "0.15", default-features = false, features = ["pulldown_cmark"] }
 
 [features]
 default = []
-# Developer build: hidden Developer page (Ctrl+Shift+D) and dev-only tools such
-# as the VR battery -> Home Assistant bridge. Unlocks only for VRChat accounts
+# Developer build: hidden Developer page (Ctrl+Shift+D). Unlocks only for VRChat accounts
 # whose hashed id is in CHOCOLA_DEV_ALLOW at build time (set locally, never
 # committed). Public builds and the MSI never enable this.
-dev = ["dep:sha2"]
+dev = []
 
 [build-dependencies]
 winres = "0.1.12"

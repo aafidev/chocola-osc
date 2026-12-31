@@ -23,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -42,7 +42,8 @@ const REAL_YTDLP: &str = "yt-dlp.real.exe";
 static STUB_MARKER: [u8; 27] = *b"chocola-vrchat-ytdlp-stub/1";
 /// Only our stub sends this. Browsers can't add custom headers to a
 /// cross-site request without a CORS preflight, which this server never
-/// answers, so web pages can't drive `/resolve`.
+/// answers. A page that points its own domain at 127.0.0.1 (DNS rebinding)
+/// isn't cross-site, so [`from_this_pc`] also checks the `Host`.
 const STUB_HEADER: &str = "x-chocola-stub";
 
 /// Shared with the UI: flips caching on/off without restarting anything.
@@ -337,13 +338,41 @@ fn ask_chocola(url: &str) -> Option<String> {
 
 // ── Server side (the running app) ───────────────────────────────────────────
 
+/// Connections served at once; players use a handful. More are dropped.
+const MAX_CONNECTIONS: usize = 64;
+
 fn serve(listener: TcpListener, tx: Sender<Event>) {
+    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            OPEN.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     for stream in listener.incoming().flatten() {
+        let slot = (OPEN.fetch_add(1, Ordering::Relaxed), Slot);
+        if slot.0 >= MAX_CONNECTIONS {
+            continue;
+        }
         let tx = tx.clone();
         std::thread::spawn(move || {
+            let _slot = slot;
             let _ = handle(stream, &tx);
         });
     }
+}
+
+/// Whether a request is from the stub or a video player rather than a web
+/// page. `Host` must be a name Chocola hands out: under DNS rebinding it's the
+/// attacker's domain. Browsers also mark requests other sites make (such as a
+/// `<video>` probing what's cached); players send no such headers.
+fn from_this_pc(req: &Request) -> bool {
+    let host = req.header("host").unwrap_or("");
+    let host = host.strip_suffix(&format!(":{PORT}")).unwrap_or(host);
+    let site = req.header("sec-fetch-site").unwrap_or("none");
+    (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+        && matches!(site, "none" | "same-origin")
+        && req.header("origin").is_none()
 }
 
 struct Request {
@@ -359,7 +388,8 @@ impl Request {
     }
 }
 
-fn read_request(s: &mut TcpStream) -> Option<Request> {
+/// Reads up to and including the blank line that ends a request's headers.
+pub(crate) fn read_head(s: &mut TcpStream) -> Option<String> {
     s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
@@ -369,7 +399,11 @@ fn read_request(s: &mut TcpStream) -> Option<Request> {
         }
         buf.push(byte[0]);
     }
-    let head = String::from_utf8(buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn read_request(s: &mut TcpStream) -> Option<Request> {
+    let head = read_head(s)?;
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
     let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
@@ -392,6 +426,9 @@ fn respond(s: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
 
 fn handle(mut s: TcpStream, tx: &Sender<Event>) -> std::io::Result<()> {
     let Some(req) = read_request(&mut s) else { return respond(&mut s, "400 Bad Request", "") };
+    if !from_this_pc(&req) {
+        return respond(&mut s, "403 Forbidden", "");
+    }
     let dir = Settings::load().folder();
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/resolve") if req.header(STUB_HEADER).is_some() => {
@@ -538,15 +575,53 @@ pub fn retry_failed() {
     }
 }
 
+/// Downloads running at once. Over that a video isn't saved this time; it
+/// still plays, and gets another chance on its next play.
+const MAX_DOWNLOADS: usize = 3;
+
+/// Whether to start downloading `key` now: not already running, not cooling
+/// down after a failure, and a slot is free.
+fn may_start(jobs: &HashMap<String, Option<Instant>>, key: &str) -> bool {
+    match jobs.get(key) {
+        Some(None) => false,
+        Some(Some(at)) if at.elapsed() < RETRY_AFTER => false,
+        _ => jobs.values().filter(|failed| failed.is_none()).count() < MAX_DOWNLOADS,
+    }
+}
+
+/// yt-dlp for a link a world chose. Its traffic goes through
+/// [`crate::public_proxy`], so nothing on the user's own network is fetched
+/// whatever the link redirects to or embeds. Such a video still plays, it
+/// just isn't saved.
+fn world_yt_dlp(proxy_port: u16) -> (std::process::Command, Option<crate::ytdl::CookieJar>) {
+    let (mut cmd, jar) = crate::ytdl::yt_dlp();
+    cmd.arg("--proxy").arg(format!("http://127.0.0.1:{proxy_port}"));
+    // yt-dlp hands the proxy on to ffmpeg, which would skip it for these.
+    cmd.env_remove("NO_PROXY");
+    (cmd, jar)
+}
+
+/// Formats to save. FTP, RTMP, RTSP and the like are left out: those can be
+/// fetched without going through the proxy.
+fn format_selector(ffmpeg: bool) -> String {
+    const WEB: &str = "[protocol~='^(http|m3u8)']";
+    // H.264 MP4 plays in both of VRChat's players (AVPro and Unity's).
+    // Merging separate video + audio needs ffmpeg; without it, take the best
+    // single MP4 that already has both.
+    if ffmpeg {
+        format!("bv*[height<=1080][vcodec^=avc1]{WEB}+ba[ext=m4a]{WEB}/b[ext=mp4]{WEB}")
+    } else {
+        format!("b[ext=mp4]{WEB}/b{WEB}")
+    }
+}
+
 fn queue_download(url: String, dir: PathBuf, tx: Sender<Event>) {
     let key = cache_key(&url);
     {
         let Ok(mut jobs) = JOBS.lock() else { return };
         let jobs = jobs.get_or_insert_with(HashMap::new);
-        match jobs.get(&key) {
-            Some(None) => return,
-            Some(Some(at)) if at.elapsed() < RETRY_AFTER => return,
-            _ => {}
+        if !may_start(jobs, &key) {
+            return;
         }
         jobs.insert(key.clone(), None);
     }
@@ -603,8 +678,12 @@ fn backfill_titles(dir: &Path) {
         })
         .take(10)
         .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let Ok(proxy) = crate::public_proxy::port() else { return };
     for (key, url) in missing {
-        let (mut cmd, _jar) = crate::ytdl::yt_dlp();
+        let (mut cmd, _jar) = world_yt_dlp(proxy);
         cmd.arg("--skip-download").arg("--no-playlist").arg("--print").arg(format!("{META_TAG}\t{META_FIELDS}")).arg("--").arg(&url);
         {
             use std::os::windows::process::CommandExt;
@@ -629,14 +708,12 @@ fn backfill_titles(dir: &Path) {
 
 fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let (mut cmd, _jar) = crate::ytdl::yt_dlp();
-    // H.264 MP4 plays in both of VRChat's players (AVPro and Unity's).
-    // Merging separate video + audio needs ffmpeg; without it, take the best
-    // single MP4 that already has both.
-    if crate::ytdl::has_ffmpeg() {
-        cmd.arg("-f").arg("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]").arg("--merge-output-format").arg("mp4");
-    } else {
-        cmd.arg("-f").arg("b[ext=mp4]/b");
+    let proxy = crate::public_proxy::port().map_err(|e| format!("Couldn't start the download: {e}"))?;
+    let (mut cmd, _jar) = world_yt_dlp(proxy);
+    let ffmpeg = crate::ytdl::has_ffmpeg();
+    cmd.arg("-f").arg(format_selector(ffmpeg));
+    if ffmpeg {
+        cmd.arg("--merge-output-format").arg("mp4");
     }
     // Live streams never end, and multi-hour loops would fill the disk.
     cmd.arg("--match-filter").arg(format!("!is_live & duration <? {MAX_SECS}"));
@@ -651,6 +728,9 @@ fn download(url: &str, dir: &Path, key: &str) -> Result<PathBuf, String> {
     }
     let out = cmd.output().map_err(|e| format!("Couldn't start yt-dlp: {e}"))?;
     if !out.status.success() {
+        if String::from_utf8_lossy(&out.stderr).contains(crate::public_proxy::REFUSED) {
+            return Err(crate::public_proxy::REFUSED.into());
+        }
         return Err(crate::ytdl::first_line(&out.stderr));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -852,6 +932,121 @@ mod tests {
         for bad in ["../x.mp4", "a/b.mp4", "..\\x.mp4", "x.exe", ".mp4", "x.mp4.part", "%2e%2e.mp4"] {
             assert!(!safe_name(bad), "{bad}");
         }
+    }
+
+    /// Sends a raw request through the real handler; returns the status line.
+    fn ask(request: &str) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        c.write_all(request.as_bytes()).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        handle(listener.accept().unwrap().0, &tx).unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        resp.lines().next().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn web_pages_cannot_use_the_server() {
+        let file = "GET /v/yt-nosuchvideo.mp4 HTTP/1.1\r\n";
+        // The stub, and VRChat's players on the URL Chocola gives them.
+        for ok in ["Host: 127.0.0.1", "Host: localhost:9697", "Host: LOCALHOST:9697\r\nRange: bytes=0-", "Host: localhost:9697\r\nSec-Fetch-Site: none"] {
+            assert_eq!(ask(&format!("{file}{ok}\r\n\r\n")), "HTTP/1.1 404 Not Found", "{ok}");
+        }
+        for bad in [
+            "Host: evil.example:9697",
+            "Host: localhost.evil.example:9697",
+            "Host: localhost:80",
+            "X-No-Host: 1",
+            "Host: localhost:9697\r\nOrigin: https://evil.example",
+            "Host: 127.0.0.1:9697\r\nSec-Fetch-Site: cross-site",
+        ] {
+            assert_eq!(ask(&format!("{file}{bad}\r\n\r\n")), "HTTP/1.1 403 Forbidden", "{bad}");
+        }
+        let rebind = format!("POST /resolve HTTP/1.1\r\nHost: evil.example:9697\r\n{STUB_HEADER}: 1\r\nContent-Length: 20\r\n\r\nhttps://example.com/");
+        assert_eq!(ask(&rebind), "HTTP/1.1 403 Forbidden");
+    }
+
+    /// The real yt-dlp (and ffmpeg) against a "public" site on 127.0.0.2
+    /// that tries every way to reach a "private" one on 127.0.0.1.
+    /// `cargo test -- --ignored yt_dlp_cannot_reach --nocapture`
+    #[test]
+    #[ignore]
+    fn yt_dlp_cannot_reach_the_local_network() {
+        use std::sync::Arc;
+        fn site(ip: &str, answer: impl Fn(&str) -> String + Send + 'static) -> (u16, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind((ip, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let count = hits.clone();
+            std::thread::spawn(move || {
+                for mut c in listener.incoming().flatten() {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let Some(head) = read_head(&mut c) else { continue };
+                    let _ = c.write_all(answer(head.split(' ').nth(1).unwrap_or("")).as_bytes());
+                }
+            });
+            (port, hits)
+        }
+        let ok = |kind: &str, body: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let (private, private_hits) = site("127.0.0.1", move |_| ok("video/mp4", "private"));
+        let inside = format!("http://127.0.0.1:{private}/v.mp4");
+        let target = inside.clone();
+        let (public, _) = site("127.0.0.2", move |path| match path {
+            "/redirect.mp4" => format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "/embed" => ok("text/html", &format!("<html><title>x</title><video src=\"{target}\"></video></html>")),
+            "/refresh" => ok("text/html", &format!("<html><meta http-equiv=\"refresh\" content=\"0;url={target}\"></html>")),
+            "/list.m3u8" => ok("application/vnd.apple.mpegurl", &format!("#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\n{target}\n#EXT-X-ENDLIST\n")),
+            "/ftp" => ok("text/html", &format!("<html><title>x</title><video><source src=\"{}\" type=\"video/mp4\"></video></html>", target.replace("http:", "ftp:"))),
+            _ => ok("video/mp4", "public video"),
+        });
+        let proxy = crate::public_proxy::start(|ip| ip == std::net::Ipv4Addr::new(127, 0, 0, 2)).unwrap();
+        let dir = std::env::temp_dir().join(format!("chocola-proxy-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Returns (saved file, how often the private site was contacted).
+        let run = |url: &str, guarded: bool, more: &[&str]| {
+            let _ = std::fs::remove_file(dir.join("v.mp4"));
+            let before = private_hits.load(Ordering::Relaxed);
+            let (mut cmd, _jar) = if guarded { world_yt_dlp(proxy) } else { crate::ytdl::yt_dlp() };
+            cmd.args(["--ignore-config", "--retries", "0", "--fragment-retries", "0", "--extractor-retries", "0"]).args(more);
+            if guarded {
+                cmd.arg("-f").arg(format_selector(false));
+            }
+            let out = cmd.arg("-o").arg(dir.join("v.%(ext)s")).arg("--").arg(url).output().unwrap();
+            let hits = private_hits.load(Ordering::Relaxed) - before;
+            println!("guarded={guarded} {more:?} {url}: private hits {hits}; {}", crate::ytdl::first_line(&out.stderr));
+            (std::fs::read(dir.join("v.mp4")).ok(), hits)
+        };
+        let page = |p: &str| format!("http://127.0.0.2:{public}/{p}");
+        assert_eq!(run(&page("video.mp4"), true, &[]).0.as_deref(), Some(&b"public video"[..]), "public videos still save");
+        let ffmpeg = ["--downloader", "ffmpeg"];
+        let backslash = format!("http://127.0.0.2:{public}\\@127.0.0.1:{private}/x.mp4");
+        for (url, more) in [
+            (inside.clone(), &[][..]),
+            (page("redirect.mp4"), &[]),
+            (page("embed"), &[]),
+            (page("refresh"), &[]),
+            (page("list.m3u8"), &[]),
+            (page("list.m3u8"), &ffmpeg),
+            (page("ftp"), &[]),
+            (backslash, &[]),
+        ] {
+            assert!(run(&url, false, more).1 > 0, "control: reachable without the proxy: {url}");
+            let (saved, hits) = run(&url, true, more);
+            assert_eq!(hits, 0, "{url}");
+            assert!(saved.is_none_or(|b| b != b"private"), "{url}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_few_downloads_run_at_once() {
+        let mut jobs: HashMap<String, Option<Instant>> = (0..MAX_DOWNLOADS).map(|i| (i.to_string(), None)).collect();
+        assert!(!may_start(&jobs, "new"));
+        jobs.insert("0".into(), Some(Instant::now()));
+        assert!(may_start(&jobs, "new"), "a finished one frees its slot");
+        assert!(!may_start(&jobs, "0"), "still cooling down");
+        assert!(!may_start(&jobs, "1"), "already running");
     }
 
     #[test]

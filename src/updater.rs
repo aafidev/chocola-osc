@@ -10,6 +10,11 @@
 //! (`shader-signing.pub`), whose trusted comment names the exact MSI file.
 //! HTTPS and the GitHub account are not trusted on their own. An unsigned
 //! release is reported and never installed. `build-installer.sh` signs it.
+//!
+//! The download folder is writable by anything running as the user, so the
+//! elevated step doesn't trust the file there: it gets the SHA-256 of the
+//! bytes whose signature was checked, and installs its own copy of exactly
+//! those bytes from a folder only administrators can write to.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,15 +22,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
-use crate::shader_package::{download, safe_file_name, verify, write_file, PUBLIC_KEY};
+use crate::shader_package::{download, release_client, safe_file_name, verify, write_file, PUBLIC_KEY};
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/aafidev/chocola-osc/releases/latest";
 const MAX_MSI_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const NOTES_FILE: &str = "notes.md";
-/// Written by the elevated installer step once the user approved UAC.
+/// Written by the (unelevated) helper once the user approved UAC.
 const APPROVED_FILE: &str = "approved";
 
 #[derive(Clone, PartialEq)]
@@ -150,11 +156,7 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 /// `Status::Ready` for a newer, verified release, or None when up to date.
 fn fetch_update() -> Result<Option<Status>, String> {
     let current = parse_version(env!("CARGO_PKG_VERSION")).ok_or("This build has no release version.")?;
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(concat!("Chocola/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    let client = release_client(Duration::from_secs(300)).map_err(|e| format!("Couldn't check for updates: {e}"))?;
     let release: Release = client
         .get(LATEST_RELEASE_API)
         .send()
@@ -206,13 +208,15 @@ fn updates_dir() -> PathBuf {
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("Chocola").join("updates")
 }
 
-/// Checks a saved MSI against the `.minisig` saved next to it.
-fn verify_file(msi: &Path) -> Result<(), String> {
+/// Checks a saved MSI against the `.minisig` saved next to it. Returns the
+/// SHA-256 (hex) of the bytes that were checked.
+fn verify_file(msi: &Path) -> Result<String, String> {
     let name = msi.file_name().and_then(|n| n.to_str()).filter(|n| safe_file_name(n)).ok_or("Bad installer name.")?;
     let bytes = std::fs::read(msi).map_err(|_| "The update is missing.".to_string())?;
     let sig = std::fs::read_to_string(msi.with_file_name(format!("{name}.minisig")))
         .map_err(|_| "The update's signature is missing.".to_string())?;
-    verify(PUBLIC_KEY, &bytes, &sig, name)
+    verify(PUBLIC_KEY, &bytes, &sig, name)?;
+    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Re-verifies the ready installer and starts the silent install: a hidden
@@ -245,11 +249,11 @@ pub fn install_and_restart() {
 static HELPER: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 fn start_install(msi: &Path) -> Result<(), String> {
-    verify_file(msi)?;
+    let sha256 = verify_file(msi)?;
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find Chocola's own path: {e}"))?;
     let approved = msi.with_file_name(APPROVED_FILE);
     let _ = std::fs::remove_file(&approved);
-    let script = install_script(std::process::id(), msi, &exe, &approved);
+    let script = helper_script(&elevated_script(std::process::id(), msi, &sha256), &exe, &approved);
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let child = std::process::Command::new("powershell.exe")
@@ -264,29 +268,60 @@ fn start_install(msi: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Two steps. The elevated one (behind a single UAC prompt) marks approval,
-/// waits for Chocola to exit and runs the MSI with no UI. The outer one stays
-/// unelevated so the restarted Chocola runs as the user, not as admin; it
-/// restarts Chocola even if the install failed, so the old version comes back.
-/// Paths go into single-quoted PowerShell strings ('' escapes a quote;
-/// nothing else is special there), and Windows paths can't contain `"`.
-fn install_script(pid: u32, msi: &Path, exe: &Path, approved: &Path) -> String {
-    let q = |p: &Path| p.display().to_string().replace('\'', "''");
-    let elevated = format!(
-        "New-Item -ItemType File -Force -Path '{approved}' | Out-Null\n\
-         Wait-Process -Id {pid} -Timeout 60 -ErrorAction SilentlyContinue\n\
-         $m = Start-Process msiexec.exe -ArgumentList '/i','\"{msi}\"','/qn','/norestart' -Wait -PassThru\n\
-         exit $m.ExitCode\n",
-        approved = q(approved),
-        msi = q(msi),
-    );
+/// A path or name inside a single-quoted PowerShell string ('' escapes a
+/// quote; nothing else is special there).
+fn ps_quote(p: &Path) -> String {
+    p.display().to_string().replace('\'', "''")
+}
+
+/// The step behind the UAC prompt: waits for Chocola to exit, reads the MSI
+/// once, and stops (exit 3) unless those bytes are the ones whose signature
+/// Chocola verified. They're installed from a new folder under Program Files,
+/// which only administrators can write to, so the file can't be swapped after
+/// the check. System tools are started by full path and modules come only from
+/// PowerShell's own folder, since the user's settings could redirect both.
+fn elevated_script(pid: u32, msi: &Path, sha256: &str) -> String {
+    let name = ps_quote(Path::new(msi.file_name().unwrap_or_default()));
     format!(
-        "try {{ Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList \
-         '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','{inner}' }} catch {{ exit 1223 }}\n\
-         if (Test-Path -LiteralPath '{approved}') {{ Start-Process -FilePath '{exe}' }}\n",
-        inner = encode_utf16_base64(&elevated),
-        approved = q(approved),
-        exe = q(exe),
+        r#"$ErrorActionPreference = 'Stop'
+$env:PSModulePath = "$PSHOME\Modules"
+Wait-Process -Id {pid} -Timeout 60 -ErrorAction SilentlyContinue
+$bytes = [IO.File]::ReadAllBytes('{msi}')
+$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '')
+if ($hash -ne '{sha256}') {{ exit 3 }}
+$root = [Environment]::GetFolderPath('ProgramFiles')
+$dir = [IO.Path]::Combine($root, 'Chocola-update-' + [Guid]::NewGuid().ToString('N'))
+$code = 1
+try {{
+    [void][IO.Directory]::CreateDirectory($dir)
+    $file = [IO.Path]::Combine($dir, '{name}')
+    [IO.File]::WriteAllBytes($file, $bytes)
+    $m = Start-Process -FilePath "$([Environment]::SystemDirectory)\msiexec.exe" -ArgumentList '/i',"`"$file`"",'/qn','/norestart' -Wait -PassThru
+    $code = $m.ExitCode
+}} finally {{
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+}}
+exit $code
+"#,
+        msi = ps_quote(msi),
+    )
+}
+
+/// The unelevated helper. Start-Process returns once UAC is answered (and
+/// throws if it was declined), so approval is marked here and the elevated
+/// step never writes to a folder the user controls. Chocola is restarted from
+/// here so it runs as the user, not as admin, and also when the install
+/// failed, so the old version comes back.
+fn helper_script(elevated: &str, exe: &Path, approved: &Path) -> String {
+    format!(
+        r#"try {{ $p = Start-Process -FilePath "$PSHOME\powershell.exe" -Verb RunAs -WindowStyle Hidden -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','{inner}' }} catch {{ exit 1223 }}
+[IO.File]::WriteAllText('{approved}', '')
+$p.WaitForExit()
+Start-Process -FilePath '{exe}'
+"#,
+        inner = encode_utf16_base64(elevated),
+        approved = ps_quote(approved),
+        exe = ps_quote(exe),
     )
 }
 
@@ -332,16 +367,74 @@ mod tests {
         assert_eq!(encode_utf16_base64("abc"), "YQBiAGMA");
     }
 
+    /// Runs both real scripts, with only the UAC prompt, the staging root and
+    /// msiexec swapped out. Returns (what "msiexec" was given, stage left over).
+    fn run_install(tag: &str, on_disk: &[u8], verified: &[u8]) -> (Option<Vec<u8>>, bool) {
+        let dir = std::env::temp_dir().join(format!("chocola O'Neil {tag} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("stage")).unwrap();
+        let msi = dir.join("Chocola-9.9.9-x86_64.msi");
+        std::fs::write(&msi, on_disk).unwrap();
+        let sha: String = Sha256::digest(verified).iter().map(|b| format!("{b:02x}")).collect();
+        let swap = |s: String, from: &str, to: &str| {
+            assert_eq!(s.matches(from).count(), 1, "{from}");
+            s.replace(from, to)
+        };
+        // A process that has already exited.
+        let mut done = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        done.wait().unwrap();
+
+        let inner = elevated_script(done.id(), &msi, &sha);
+        let inner = swap(inner, "[Environment]::GetFolderPath('ProgramFiles')", &format!("'{}'", ps_quote(&dir.join("stage"))));
+        let line = inner.lines().find(|l| l.contains("msiexec.exe")).unwrap().to_string();
+        let inner = swap(inner, &line, &format!("[IO.File]::Copy($file, '{}'); $m = @{{ ExitCode = 0 }}", ps_quote(&dir.join("installed"))));
+
+        let app = dir.join("app.cmd");
+        std::fs::write(&app, "@echo x> \"%~dp0restarted\"\r\n").unwrap();
+        let approved = dir.join(APPROVED_FILE);
+        let outer = swap(helper_script(&inner, &app, &approved), "-Verb RunAs ", "");
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+            .arg(encode_utf16_base64(&outer))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(approved.exists(), "approval is marked");
+        for _ in 0..100 {
+            if dir.join("restarted").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(dir.join("restarted").exists(), "Chocola comes back either way");
+        let left = std::fs::read_dir(dir.join("stage")).unwrap().count() > 0;
+        let installed = std::fs::read(dir.join("installed")).ok();
+        std::thread::sleep(Duration::from_millis(300)); // app.cmd closing
+        let _ = std::fs::remove_dir_all(&dir);
+        (installed, left)
+    }
+
     #[test]
-    fn install_script_escapes_quotes() {
-        let s = install_script(42, Path::new("C:/Users/O'Neil/x.msi"), Path::new("C:/P F/Chocola.exe"), Path::new("C:/Users/O'Neil/approved"));
-        assert!(s.contains("-Verb RunAs"));
-        assert!(s.contains("Test-Path -LiteralPath 'C:/Users/O''Neil/approved'"));
-        assert!(s.contains("-FilePath 'C:/P F/Chocola.exe'"));
+    fn verified_installer_is_staged_and_run() {
+        assert_eq!(run_install("good", b"signed msi", b"signed msi"), (Some(b"signed msi".to_vec()), false));
+    }
+
+    #[test]
+    fn installer_swapped_after_the_check_is_refused() {
+        assert_eq!(run_install("swapped", b"attacker msi", b"signed msi"), (None, false));
+    }
+
+    #[test]
+    fn helper_elevates_and_carries_the_checked_hash() {
+        let inner = elevated_script(42, Path::new("C:/Users/O'Neil/x.msi"), "abc123");
+        assert!(inner.contains("Wait-Process -Id 42") && inner.contains("-ne 'abc123'") && inner.contains("ReadAllBytes('C:/Users/O''Neil/x.msi')"));
+        let s = helper_script(&inner, Path::new("C:/P F/Chocola.exe"), Path::new("C:/Users/O'Neil/approved"));
+        assert!(s.contains("-Verb RunAs") && s.contains("'C:/Users/O''Neil/approved'") && s.contains("-FilePath 'C:/P F/Chocola.exe'"));
         let b64 = s.split("'-EncodedCommand','").nth(1).unwrap().split('\'').next().unwrap();
-        let inner = decode_utf16_base64(b64);
-        assert!(inner.contains("Wait-Process -Id 42"));
-        assert!(inner.contains("'\"C:/Users/O''Neil/x.msi\"','/qn'"));
+        assert_eq!(decode_utf16_base64(b64), inner);
+        assert!(!inner.contains("approved"), "the elevated step writes nothing to the user's folder");
+        // CreateProcess allows 32767 characters.
+        assert!(encode_utf16_base64(&s).len() < 30_000);
     }
 
     fn decode_utf16_base64(s: &str) -> String {

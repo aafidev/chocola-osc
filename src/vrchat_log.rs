@@ -44,6 +44,13 @@ const KEEP: usize = 200;
 /// On (re)opening a log, read back this far to catch the current world and
 /// recent requests from before Chocola started.
 const BACKFILL: u64 = 2 << 20;
+/// Worlds can write anything into the log. Lines longer than this are skipped,
+/// so one that never ends can't pile up in memory.
+const MAX_LINE: usize = 64 * 1024;
+/// Longest video link kept (same order as browsers allow).
+const MAX_URL: usize = 4096;
+/// Longest rich-text tag, including the closing `>`.
+const MAX_TAG: usize = 41;
 
 /// Starts polling the newest log once a second. Call once.
 pub fn spawn() {
@@ -93,9 +100,13 @@ fn poll() {
     t.pos += n as u64;
     let text = std::mem::take(&mut t.partial) + &String::from_utf8_lossy(&buf);
     let mut lines: Vec<&str> = text.split('\n').collect();
-    t.partial = lines.pop().unwrap_or_default().to_string();
+    t.partial = match lines.pop().unwrap_or_default() {
+        // Too long: drop it, and the rest of it once it ends.
+        l if l.len() > MAX_LINE => "\u{0}".to_string(),
+        l => l.to_string(),
+    };
     for line in lines {
-        if line.starts_with('\u{0}') {
+        if line.starts_with('\u{0}') || line.len() > MAX_LINE {
             continue;
         }
         match parse(line) {
@@ -128,9 +139,10 @@ fn strip_tags(s: &str) -> String {
     let mut rest = s;
     while let Some(i) = rest.find('<') {
         out.push_str(&rest[..i]);
-        match rest[i..].find('>') {
+        // Looks only as far as a tag can reach, so a run of '<' stays linear.
+        match rest.as_bytes()[i..].iter().take(MAX_TAG).position(|&b| b == b'>') {
             // A tag starts with a letter or '/', e.g. <color=#fff> / </b>.
-            Some(j) if j <= 40 && rest[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') && !rest[i + 1..i + j].contains('<') => {
+            Some(j) if rest[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') && !rest[i + 1..i + j].contains('<') => {
                 rest = &rest[i + j + 1..]
             }
             _ => {
@@ -172,7 +184,7 @@ fn parse(raw: &str) -> Option<Line> {
     let url = url.split_whitespace().next()?;
     let user = user.trim();
     let lower = url.to_ascii_lowercase();
-    if user.is_empty() || user.chars().count() > 64 || !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    if user.is_empty() || user.chars().count() > 64 || url.len() > MAX_URL || !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return None;
     }
     Some(Line::Request { user: user.to_string(), url: url.to_string(), at: timestamp(&line).unwrap_or(0) })
@@ -218,5 +230,19 @@ mod tests {
     #[test]
     fn tags_strip_but_text_survives() {
         assert_eq!(strip_tags("<color=#fff>A</color> 1 < 2 > 0"), "A 1 < 2 > 0");
+        assert_eq!(strip_tags("<é><b>日本</b><"), "<é>日本<");
+        let longest = format!("<{}>", "a".repeat(MAX_TAG - 2));
+        assert_eq!(strip_tags(&longest), "");
+        let too_long = format!("<{}>", "a".repeat(MAX_TAG - 1));
+        assert_eq!(strip_tags(&too_long), too_long);
+    }
+
+    #[test]
+    fn unclosed_tags_are_linear() {
+        // The old forward scan needed minutes for this.
+        let s = "<".repeat(2_000_000);
+        let t = std::time::Instant::now();
+        assert_eq!(strip_tags(&s).len(), s.len());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 }

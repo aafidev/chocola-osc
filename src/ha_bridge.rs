@@ -313,13 +313,21 @@ fn test(client: &reqwest::blocking::Client) -> Result<String, String> {
     }
 }
 
+const MAX_WS_MESSAGE: usize = 256 * 1024;
+
 /// Save every embedded blueprint into HA (websocket `blueprint/save`,
 /// overwriting older Chocola copies). Blocking; runs on the worker thread.
 pub fn install_blueprints() -> Result<String, String> {
     use tungstenite::Message;
     let (url, token) = config()?;
     let ws_url = format!("{}/api/websocket", url.replacen("http", "ws", 1));
-    let (mut ws, _) = tungstenite::connect(ws_url.as_str())
+    // Home Assistant's answers here are tiny; the default limit is 64 MB.
+    let limits = tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(MAX_WS_MESSAGE),
+        max_frame_size: Some(MAX_WS_MESSAGE),
+        ..Default::default()
+    };
+    let (mut ws, _) = tungstenite::client::connect_with_config(ws_url.as_str(), Some(limits), 3)
         .map_err(|e| format!("Couldn't open Home Assistant's websocket: {e}"))?;
     fn read_json<S: std::io::Read + std::io::Write>(
         ws: &mut tungstenite::WebSocket<S>,
@@ -332,7 +340,10 @@ pub fn install_blueprints() -> Result<String, String> {
             }
         }
     }
-    read_json(&mut ws)?; // auth_required
+    // The token is only sent to something that greets like Home Assistant.
+    if read_json(&mut ws)?["type"] != "auth_required" {
+        return Err("That address didn't answer like Home Assistant.".into());
+    }
     ws.send(Message::Text(serde_json::json!({"type": "auth", "access_token": token}).to_string()))
         .map_err(|e| e.to_string())?;
     let auth = read_json(&mut ws)?;
@@ -468,6 +479,18 @@ mod tests {
     fn install_blueprints_live() {
         migrate_legacy();
         println!("{:?}", install_blueprints());
+    }
+
+    /// RUSTSEC-2026-0650: nesting hidden in serde_json's private RawValue key
+    /// got past its depth limit, and a deep one overflowed the stack.
+    #[test]
+    fn hidden_json_nesting_is_rejected() {
+        let mut nested = "1".to_string();
+        for _ in 0..2 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120)).replace('\\', "\\u005c").replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        assert!(serde_json::from_str::<serde_json::Value>(&nested).is_err());
     }
 
     #[test]

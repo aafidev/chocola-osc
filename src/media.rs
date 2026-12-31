@@ -125,9 +125,11 @@ fn try_get() -> windows::core::Result<Option<MediaInfo>> {
         Err(_) => return Ok(None),
     };
     let props = session.TryGetMediaPropertiesAsync()?.get()?;
-    let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
-    let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
-    let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
+    // Set by the playing app or web page, so untrusted.
+    let clean = |h: windows::core::Result<windows::core::HSTRING>| h.map(|h| crate::chatbox::clean_line(&h.to_string())).unwrap_or_default();
+    let title = clean(props.Title());
+    let artist = clean(props.Artist());
+    let album = clean(props.AlbumTitle());
     if title.is_empty() && artist.is_empty() {
         return Ok(None);
     }

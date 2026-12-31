@@ -103,6 +103,38 @@ impl Settings {
     }
 }
 
+/// Longest title/artist/album kept: far more than a 144-char message can show.
+const MAX_FIELD: usize = 300;
+
+/// Titles, artists and names come from whatever app, web page or service is
+/// playing. Makes one a single bounded line: control characters, line breaks
+/// and runs of whitespace become one space, text-direction overrides are
+/// dropped. Apply where such text enters the app; [`clamp`] only limits size.
+pub fn clean_line(s: &str) -> String {
+    let mut out = String::new();
+    let (mut len, mut gap) = (0, false);
+    // The input is bounded too, so megabytes of spaces cost nothing.
+    for c in s.chars().take(MAX_FIELD * 8) {
+        if c.is_control() || c.is_whitespace() {
+            gap = len > 0;
+            continue;
+        }
+        if matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        if len + usize::from(gap) >= MAX_FIELD {
+            break;
+        }
+        if std::mem::take(&mut gap) {
+            out.push(' ');
+            len += 1;
+        }
+        out.push(c);
+        len += 1;
+    }
+    out
+}
+
 fn fmt_time(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -177,6 +209,16 @@ mod tests {
         assert!(out.ends_with('…'));
         let many = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
         assert_eq!(clamp(&many).lines().count(), MAX_LINES);
+    }
+
+    #[test]
+    fn untrusted_titles_stay_on_one_short_line() {
+        let hostile = "Now playing\nhttp://evil.example\r\n\u{2028}\u{1}bell\u{7}\0\0hidden\u{202E}x";
+        assert_eq!(clean_line(hostile), "Now playing http://evil.example bell hiddenx");
+        assert_eq!(clean_line("  \u{0}\n "), "");
+        assert_eq!(clean_line("夜に駆ける — YOASOBI 👩‍🎤 (100%)"), "夜に駆ける — YOASOBI 👩‍🎤 (100%)");
+        assert_eq!(clean_line(&"é".repeat(5_000_000)).chars().count(), MAX_FIELD);
+        assert!(clean_line(&"a ".repeat(5_000)).chars().count() <= MAX_FIELD);
     }
 
     #[test]

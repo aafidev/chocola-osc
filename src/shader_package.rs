@@ -115,11 +115,7 @@ fn install_latest() -> Result<String, String> {
     let project = project().ok_or("Choose your Unity avatar project first.")?;
     check_project(&project)?;
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(concat!("Chocola/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("Couldn't start the download: {e}"))?;
+    let client = release_client(Duration::from_secs(120)).map_err(|e| format!("Couldn't start the download: {e}"))?;
     let release: Release = client
         .get(LATEST_RELEASE_API)
         .send()
@@ -245,6 +241,32 @@ fn queue_import(project: &Path, package: &Path) -> Result<(), String> {
     write_file(&path, script.as_bytes()).map_err(|e| format!("Couldn't write to the project: {e}"))
 }
 
+/// HTTPS on GitHub or its download hosts: the only place releases come from.
+fn is_github(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    url.scheme() == "https" && (host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+/// The client for every release request. Redirects are held to [`is_github`]
+/// too, so release metadata can't steer Chocola to plain HTTP or to an
+/// address on the user's own network.
+pub(crate) fn release_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .user_agent(concat!("Chocola/", env!("CARGO_PKG_VERSION")))
+        .timeout(timeout)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|hop| {
+            if hop.previous().len() > 5 {
+                hop.error("too many redirects")
+            } else if is_github(hop.url()) {
+                hop.follow()
+            } else {
+                hop.error("redirected away from GitHub")
+            }
+        }))
+        .build()
+}
+
 /// GET with a size cap, so a hostile or broken server can't fill memory.
 /// `progress` gets 0..=1 as bytes arrive (only when the size is known).
 pub(crate) fn download(
@@ -253,8 +275,8 @@ pub(crate) fn download(
     max: u64,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<u8>, String> {
-    if !url.starts_with("https://") {
-        return Err("Refusing a download that isn't HTTPS.".into());
+    if !reqwest::Url::parse(url).is_ok_and(|u| is_github(&u)) {
+        return Err("Refusing a download that isn't from GitHub over HTTPS.".into());
     }
     let resp = client
         .get(url)
@@ -362,6 +384,36 @@ mod tests {
     #[test]
     fn release_key_rejects_test_signature() {
         assert!(verify(PUBLIC_KEY, TEST_PKG, TEST_SIG, "Test-v1.unitypackage").is_err());
+    }
+
+    #[test]
+    fn downloads_stay_on_github_over_https() {
+        let ok = |u: &str| is_github(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://github.com/aafidev/chocola-osc/releases/download/v1/x.msi"));
+        assert!(ok("https://release-assets.githubusercontent.com/x?sig=1"));
+        for bad in [
+            "http://github.com/x",
+            "https://127.0.0.1:9697/x",
+            "https://192.168.1.1/x",
+            "https://github.com.evil.example/x",
+            "https://github.com@evil.example/x",
+            "https://evilgithubusercontent.com/x",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
+
+    /// `cargo test -- --ignored live_release_download --nocapture`
+    #[test]
+    #[ignore]
+    fn live_release_download_follows_githubs_redirect() {
+        let client = release_client(Duration::from_secs(60)).unwrap();
+        let release: Release = client.get(LATEST_RELEASE_API).send().unwrap().error_for_status().unwrap().json().unwrap();
+        let sig = release.assets.iter().find(|a| a.name.ends_with(".minisig")).unwrap();
+        let bytes = download(&client, &sig.browser_download_url, MAX_SIGNATURE_BYTES, &mut |_| {}).unwrap();
+        assert!(Signature::decode(std::str::from_utf8(&bytes).unwrap()).is_ok());
+        // github.com redirecting off the allowed hosts (its own docs site) is refused.
+        assert!(client.get("https://github.com/docs").send().map_or(true, |r| is_github(r.url())));
     }
 
     #[test]

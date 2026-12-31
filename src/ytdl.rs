@@ -288,7 +288,37 @@ pub fn platform(url: &str) -> &'static str {
     }
 }
 
-/// Video title as a filesystem-safe file stem.
+/// File name (without extension) for a remote title. The result is used in
+/// yt-dlp's `-o` template, so nothing in it may act as a path (separators,
+/// drive, `..`), as template syntax (`%(…)s`) or as a variable (`%X%`, `$X`),
+/// both of which yt-dlp expands.
+fn file_stem(title: &str) -> String {
+    let safe: String = title
+        .chars()
+        .take(120)
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            '%' => '％',
+            '$' => '＄',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    // Windows drops trailing dots and spaces; this also removes "." and "..".
+    let safe = safe.trim().trim_end_matches(['.', ' ']);
+    if safe.is_empty() {
+        return "download".to_string();
+    }
+    // CON, NUL, COM1… are devices whatever the extension.
+    let base = safe.split('.').next().unwrap_or(safe).trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| base.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN＄" | "CONOUT＄") || numbered("COM") || numbered("LPT") {
+        return format!("_{safe}");
+    }
+    safe.to_string()
+}
+
+/// Video title, as the site gives it.
 pub fn get_title(url: &str) -> Result<String, String> {
     check_url(url)?;
     let (mut cmd, _jar) = yt_dlp();
@@ -301,12 +331,7 @@ pub fn get_title(url: &str) -> Result<String, String> {
     if !output.status.success() {
         return Err(first_line(&output.stderr));
     }
-    let forbidden = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .chars()
-        .map(|c| if forbidden.contains(&c) { '_' } else { c })
-        .collect())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Shown instead of YouTube's bot check, which only a sign-in gets past.
@@ -345,6 +370,8 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
             }
         },
     };
+    // Shown in the app and announced in VRChat.
+    let title = crate::chatbox::clean_line(&title);
     let platform = platform(url);
     send(Event::Starting { title: title.clone() });
     let Some(output_dir) = settings.folder() else {
@@ -359,12 +386,7 @@ pub fn run_job(url: &str, preset_title: Option<String>, settings: &Settings, sen
         send(Event::Failed { reason: format!("Couldn't create {}: {e}", output_dir.display()) });
         return;
     }
-    let stem = title.trim();
-    let safe_stem: String = stem
-        .chars()
-        .take(120)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let safe_stem = file_stem(&title);
     let out_template = output_dir.join(format!("{safe_stem}.%(ext)s"));
 
     let (mut cmd, _jar) = yt_dlp();
@@ -577,6 +599,39 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].0, "Song | https://evil.example/#");
         assert_eq!(r[0].1, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn remote_titles_cannot_leave_the_download_folder() {
+        let dir = Path::new(r"C:\Users\me\Music");
+        for title in [
+            r"..\..\Public\dropped",
+            "../escaped-out/dropped",
+            r"C:\Users\Public\x",
+            r"\\attacker.example\share\x",
+            r"\rooted",
+            "C:x",
+            "file.txt:stream",
+            "..",
+            ". .",
+            "",
+            "%(uploader)s",
+            "%APPDATA%",
+            "$USERPROFILE",
+            "NUL",
+            "com1.live",
+        ] {
+            let stem = file_stem(title);
+            let out = dir.join(format!("{stem}.mp3"));
+            assert_eq!(out.parent(), Some(dir), "{title:?} -> {out:?}");
+            assert!(!stem.contains(['/', '\\', ':', '%', '$', '"']) && !stem.is_empty(), "{title:?} -> {stem:?}");
+        }
+        assert_eq!(file_stem("NUL"), "_NUL");
+        assert_eq!(file_stem("com1.live"), "_com1.live");
+        // Ordinary titles keep their name.
+        assert_eq!(file_stem("夜に駆ける - YOASOBI (Live) feat. X"), "夜に駆ける - YOASOBI (Live) feat. X");
+        assert_eq!(file_stem("Console Love"), "Console Love");
+        assert_eq!(file_stem("AC/DC: T.N.T."), "AC_DC_ T.N.T");
     }
 
     #[test]

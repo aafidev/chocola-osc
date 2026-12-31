@@ -185,8 +185,10 @@ fn listening(m: &Music, now: u64) -> Value {
     a
 }
 
-/// Discord rejects text fields over 128 chars or under 2.
+/// Discord rejects text fields over 128 chars or under 2. World and group
+/// names are written by other people, so every field is made one clean line.
 fn field(s: &str) -> String {
+    let s = &crate::chatbox::clean_line(s);
     let mut out: String = s.chars().take(128).collect();
     if out.chars().count() > 127 && s.chars().count() > 128 {
         out = out.chars().take(127).collect::<String>() + "…";
@@ -277,6 +279,7 @@ mod tests {
     #[test]
     fn fields_fit_discord_limits() {
         assert_eq!(field("x").chars().count(), 2);
+        assert_eq!(field("World\nhttp://evil.example\0"), "World http://evil.example");
         assert_eq!(field(&"é".repeat(300)).chars().count(), 128);
         let stripped = without_asset_keys(json!({ "assets": { "large_image": "app_logo", "large_text": "C", "small_image": "https://x" } }));
         assert_eq!(stripped["assets"], json!({ "small_image": "https://x" }));

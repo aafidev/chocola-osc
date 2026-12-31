@@ -302,11 +302,11 @@ pub async fn get_current_spotify_song() -> Option<NowPlayingInfo> {
     if let Some(PlayableItem::Track(track)) = playback.item {
         let progress_ms = playback.progress.map(|d| d.num_milliseconds().max(0) as u64).unwrap_or(0);
         return Some(NowPlayingInfo {
-            song_name: track.name.clone(),
-            artist: artists(&track),
+            song_name: crate::chatbox::clean_line(&track.name),
+            artist: crate::chatbox::clean_line(&artists(&track)),
             progress_ms,
             duration_ms: track.duration.num_milliseconds().max(0) as u64,
-            album: track.album.name.clone(),
+            album: crate::chatbox::clean_line(&track.album.name),
             album_art_url: pick_image(&track.album.images, 300),
             track_uri: track.id.as_ref().map(|id| id.uri()),
             is_playing,
