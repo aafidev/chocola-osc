@@ -119,6 +119,10 @@ There's an optional pre-commit hook that blocks secret files and token-looking l
 git config core.hooksPath .githooks
 ```
 
+## License
+
+Chocola is open source under the [MIT License](LICENSE). Forks are welcome; keep the copyright notice so the original gets credited. Bundled fonts and libraries keep their own licenses.
+
 ---
 
 <div align="center"><sub>Made by Aayuri. Not affiliated with VRChat, Spotify or Discord.</sub></div>

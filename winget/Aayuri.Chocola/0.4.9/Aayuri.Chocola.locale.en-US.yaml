@@ -8,7 +8,7 @@ PublisherSupportUrl: https://github.com/aafidev/chocola-osc/issues
 Author: Aayuri
 PackageName: Chocola
 PackageUrl: https://github.com/aafidev/chocola-osc
-License: All Rights Reserved
+License: MIT
 Copyright: Copyright (c) Aayuri
 ShortDescription: VRChat companion app for Windows — music chatbox, Discord presence, audio-reactive shaders, friends, playspace.
 Description: |-
